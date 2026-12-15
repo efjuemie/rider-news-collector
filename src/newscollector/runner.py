@@ -23,6 +23,7 @@ from .fetch.encoding import decode_archived
 from .index.base import IndexRecordInput, PaginationDrift
 from .index.importer import has_credentials, safe_diagnostic, safe_inspect_url, valid_url
 from .index.newspapers import get_adapter, is_website_source
+from .index.newspapers.chinanews import ChinaNewsAdapter
 from .index.newspapers.web_common import WebNewsAdapter, WebPage
 from .index.newspapers.gmw import GmwAdapter
 from .index.newspapers.people_daily import PeopleDailyAdapter
@@ -385,8 +386,11 @@ async def _index(repo, pid, source, adapter, stop, stats, delay, retries, search
             hits = page.reported_hits
             if hits is None and source == "cyol_zgqnb":
                 hits = getattr(page, "raw_total", None)
-            decision = decide_window_plan(window, hits, caps, min(search["split_threshold"],
-                                                                  search["reported_display_cap"]))
+            threshold = min(search["split_threshold"], search["reported_display_cap"])
+            # A planning threshold alone is not evidence of a China News result cap.
+            if source == "chinanews" and (window.end_exclusive - window.start_date).days == 1:
+                threshold = None
+            decision = decide_window_plan(window, hits, caps, threshold)
             if decision == "partial_capacity" and not isinstance(page, WebPage):
                 repo.db.execute("""UPDATE windows SET status='partial_capacity',reported_hits=?,
                     updated_at=? WHERE window_id=?""", (hits, now(), key))
@@ -608,6 +612,8 @@ async def _articles(repo, pid, source, adapter, execution, stop, limit, stats, d
         try:
             options = {"allowed_url": adapter.allowed_url} if isinstance(adapter, WebNewsAdapter) else {}
             fetched = await downloader.download(url, fallback=retries.delay(count), defer=True, **options)
+            if isinstance(adapter, ChinaNewsAdapter) and fetched.fetch_status == "succeeded":
+                await adapter.complete_article(fetched, downloader, archive)
             if retries.fatal():
                 return True
             if fetched.fetch_status == "waiting_auth":

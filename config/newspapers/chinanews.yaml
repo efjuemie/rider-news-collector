@@ -1,0 +1,9 @@
+source_id: chinanews
+search_url: https://sou.chinanews.com.cn/search/news
+allowed_domains: [chinanews.com.cn, chinanews.com]
+page_size: 10
+capabilities:
+  supports_date_filter: true
+  supports_sort: true
+  pagination_type: page
+  requires_browser: false

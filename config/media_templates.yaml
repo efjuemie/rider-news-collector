@@ -178,3 +178,16 @@ templates:
     body_xpath: '//*[@id="p-detail" or @id="detail"] | //*[contains(concat(" ",normalize-space(@class)," ")," main-aticle ")][not(//*[@id="p-detail" or @id="detail"])]'
     source_xpath: *xinhua_source
     published_at_xpath: '//*[contains(concat(" ",normalize-space(@class)," ")," h-time ")]'
+  - &chinanews
+    id: chinanews_legacy
+    only_source: "chinanews"
+    source_id: chinanews
+    carrier: website
+    domains: [chinanews.com.cn, chinanews.com]
+    verified: true
+    match_xpath: '//*[contains(concat(" ",normalize-space(@class)," ")," left-t ") or contains(concat(" ",normalize-space(@class)," ")," left-time ")]'
+    title_xpath: '//h1'
+    body_xpath: '//*[contains(concat(" ",normalize-space(@class)," ")," left_zw ")]'
+  - <<: *chinanews
+    id: chinanews_modern
+    match_xpath: '//*[contains(concat(" ",normalize-space(@class)," ")," left_zw ")]'

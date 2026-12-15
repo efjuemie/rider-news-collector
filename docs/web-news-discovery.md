@@ -46,7 +46,11 @@ Vite/React 入口 `https://so.news.cn/#search/<searchFields>/<keyword>/<curPage>
 
 已验证入口为表单 POST `https://sou.chinanews.com.cn/search/news`，HTTPX 返回 200。字段为 q、searchField=all、sortType=time、dateType=all 或 custom、startDate 与 endDate（YYYY-MM-DD）、channel=all、空 editor、shouQiFlag=show、pageNum=1。2020 全年自定义窗口返回 317 条，全时段为 2335 条，可按日期二分。
 
-页面内嵌 docArr 数组含 unique_id、title、url、pubtime、createtime、primary_channel、content_without_tag、thumbnail_file。另有 totalNum、pageSize=10、pageNum，可据此推算末页，尚未验证末页行为。零结果需核对 totalNum=0 与“没有找到相关内容”。正文 .left_zw，时间和来源 .left-t / .left-time。旧页或混合编码交由 fetch/encoding.py 判定，列表字段不可冒充正文。
+据 2026-12-15 探测，Origin 为 `https://sou.chinanews.com.cn`，Referer 为该站 `/search.do`。custom 的结束日期含当日。按时间倒序读取脚本中的 `docArr` JSON 数组，核对 `pageNum`、`totalNum`、`pageSize=10` 和实际条数。仅当首屏总数为零、数组为空、显示“没有找到相关内容”且无验证或限流提示，才确认空结果。尚未确认容量上限。
+
+`unique_id` 末段与原文 URL 的数字 ID 对齐。去掉 title 中的高亮标签，采用 pubtime，`content_without_tag` 仅作摘要比对。另见 createtime、primary_channel、thumbnail_file。官方域为 chinanews.com.cn 和历史域 chinanews.com。
+
+2026 与 2020 原页均用 h1 和 `.left_zw`。新版头部为 `.content_left_time`，旧版为 `.left-t` / `.left-time`。忽略侧栏 `.news_source` 和正文内的日期、来源，去掉字号、分享、互动控件。来源区分中新社、中新网、他媒转载和未知。旧页由 fetch/encoding.py 解码 GBK、GB18030 或 UTF-8。分页仅跟随同主机、同文章路径的连续编号链接，按序合并正文，排除推荐、纯视频与图集。分页行为以离线合成样本验证。
 
 ### 央视网文字新闻 · cctv_web（W2-3）
 

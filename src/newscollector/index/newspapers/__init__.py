@@ -1,4 +1,5 @@
 from .base import BaseNewspaperAdapter
+from .chinanews import ChinaNewsAdapter
 from .cyol import CyolAdapter
 from .gmw import GmwAdapter
 from .people_cn import PeopleCnAdapter
@@ -15,6 +16,7 @@ _NEWSPAPER_ADAPTERS = {
 _WEBSITE_ADAPTERS = {
     PeopleCnAdapter.source_id: PeopleCnAdapter,
     XinhuaNetAdapter.source_id: XinhuaNetAdapter,
+    ChinaNewsAdapter.source_id: ChinaNewsAdapter,
 }
 _ADAPTERS = {**_NEWSPAPER_ADAPTERS, **_WEBSITE_ADAPTERS}
 

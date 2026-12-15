@@ -314,6 +314,10 @@ class Repository:
                     if page.status == "partial_capacity":
                         accessible = min(total, (raw - 1) * size + len(page.raw_ids))
                     validate_page_count(raw, len(page.raw_ids), accessible, size, False)
+                elif source == "chinanews" and page.status == "partial_capacity" and page.observed_cap:
+                    boundary = (number - 1) * size + len(page.raw_ids)
+                    accessible = page.observed_cap if boundary == page.observed_cap else total
+                    validate_page_count(number, len(page.raw_ids), accessible, size, False)
                 else:
                     validate_page_count(number, len(page.raw_ids), total, size, page.is_last)
             elif source != "ringdata" and not web_eof:
@@ -591,7 +595,7 @@ class Repository:
             snapshot_id = row[0]
             if eligible:
                 self._retire_auth(target_id, snapshot_id)
-            elif s.page_class != "redirect":
+            elif s.page_class not in ("redirect", "article_part"):
                 execute("""INSERT INTO attempts(stage,ref_id,execution_id,error_type,error_msg,status_code,created_at)
                         VALUES('fetch',?,?,?,?,?,?)""", (target_id, execution_id, s.page_class,
                         s.decode_error or (result.error if s is result.latest else s.page_class), s.status_code, stamp))
