@@ -17,7 +17,7 @@ from .archive import HtmlArchive
 from .config import load_config
 from .db.repository import Repository, now
 from .index.importer import ensure_window, import_index, safe_diagnostic, valid_url
-from .index.newspapers import get_adapter, list_sources
+from .index.newspapers import get_adapter, list_all_sources
 from .index.newspapers.people_daily import UnconfirmedPage
 from .index.planner import full_range_window, Window, expand_keywords, monthly_windows, plan_capacity
 from .index.ringdata_cdp import (
@@ -69,7 +69,7 @@ def probe(source: str = typer.Option(...), keyword: str = typer.Option(...),
     """Inspect one search page without opening collection storage."""
     if out is not None and out.exists():
         raise typer.BadParameter("Output file already exists", param_hint="--out")
-    if source not in list_sources():
+    if source not in list_all_sources():
         raise typer.BadParameter("Unknown newspaper")
     cfg = load_config(config)
     try:
@@ -138,7 +138,7 @@ def create(name: str | None = typer.Option(None), config: Path = typer.Option(DE
         if source_id == "ringdata":
             for word in words:
                 windows.extend(monthly_windows(word, search.start_date, search.end_date))
-        elif source_id in list_sources():
+        elif source_id in list_all_sources():
             windows.extend(full_range_window(word, search.start_date, search.end_date, source_id) for word in words)
         else:
             raise typer.BadParameter(f"Unknown source {source_id}")
@@ -713,7 +713,7 @@ def reparse_command(source: str | None = typer.Option(None), plan: str | None = 
     cfg = load_config(config)
     with _open(cfg) as repo:
         pid = _plan_row(repo, plan)["plan_id"] if plan else None
-        if source and source not in [*list_sources(), "ringdata"]:
+        if source and source not in [*list_all_sources(), "ringdata"]:
             raise typer.BadParameter("Unknown source")
         typer.echo(f"Reparsed {reparse(repo, cfg, pid, source)} snapshots")
 

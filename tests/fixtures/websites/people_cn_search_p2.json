@@ -1,0 +1,21 @@
+{
+  "synthetic": true,
+  "code": "0",
+  "data": {
+    "total": 11,
+    "size": 10,
+    "current": 2,
+    "pages": 2,
+    "records": [
+      {
+        "id": "n10",
+        "contentId": "c10",
+        "title": "100名<em>外卖骑手</em>走进驿站",
+        "originName": "人民网－人民日报",
+        "displayTime": 1736988110000,
+        "url": "https://society.people.com.cn/n1/2025/0116/c1-10.html",
+        "content": "<em>骑手</em>说：“ＡＢＣ。”"
+      }
+    ]
+  }
+}

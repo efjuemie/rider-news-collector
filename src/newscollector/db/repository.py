@@ -15,6 +15,7 @@ from ..index.importer import has_credentials, valid_url
 from ..index.newspapers.cyol import CyolPage
 from ..index.newspapers.gmw import GmwPage
 from ..index.newspapers.people_daily import checked_document
+from ..index.newspapers.web_common import WebPage
 from ..index.planner import Window, bisect_window
 from ..parse.base import ParseResult
 from .schema import TaskStatus, connect, utc_stamp
@@ -238,7 +239,11 @@ class Repository:
                 if record.provider not in ("ringdata", source):
                     raise ValueError("Record provider conflicts with source_id")
                 records.append(replace(record, source_id=source, provider=source))
-            if not ids:
+            web_raw = isinstance(page, WebPage) and bool(page.raw_ids)
+            web_eof = (isinstance(page, WebPage) and not ids and page.is_last and number > 1
+                       and page.reported_hits == window["reported_hits"] and page.page_size == window["page_size"]
+                       and page.page_size and 0 < (page.reported_hits or 0) <= (number - 1) * page.page_size)
+            if not ids and not web_raw and not web_eof:
                 if (window["reported_hits"] or 0) > 0 or (page.reported_hits or 0) > 0:
                     if source != "ringdata":
                         raise PaginationDrift("Incomplete page with positive reported_hits")
@@ -288,6 +293,9 @@ class Repository:
                 raise ValueError(f"Cannot append to {window['status']} window")
             if number > window["next_page_no"]:
                 raise ValueError("Skipped page")
+            if web_raw and execute("""SELECT 1 FROM index_pages WHERE window_id=? AND page_fingerprint=?""",
+                                   (window_id, fingerprint)).fetchone():
+                raise PaginationDrift("Repeated web page")
             if ids and execute("""SELECT 1 FROM index_pages WHERE window_id=? AND page_no=?
                                AND page_fingerprint=?""", (window_id, number - 1, fingerprint)).fetchone():
                 raise PaginationDrift("Repeated adjacent page")
@@ -296,7 +304,10 @@ class Repository:
             if isinstance(page, CyolPage):
                 # The servlet paginates raw layouts. C3 below counts distinct articles.
                 validate_page_count(number, len(page.raw_ids), page.raw_total, size, page.is_last)
-            elif source != "ringdata":
+            elif web_raw:
+                # Official search totals include out-of-window and off-site rows.
+                validate_page_count(number, len(page.raw_ids), total, size, page.is_last)
+            elif source != "ringdata" and not web_eof:
                 validate_page_count(number, len(ids), total, size, page.is_last)
             for position, r in enumerate(records, 1):
                 invalid = isinstance(page, GmwPage) and position in page.invalid_dates
@@ -335,6 +346,9 @@ class Repository:
                     if not invalid:
                         execute("UPDATE index_records SET last_seen_at=? WHERE index_pk=?", (stamp, row[0]))
                 pk = row[0]
+                if web_raw and execute("SELECT 1 FROM query_hits WHERE window_id=? AND index_pk=?",
+                                       (window_id, pk)).fetchone():
+                    raise PaginationDrift("Overlapping web pages")
                 execute("""INSERT INTO query_hits(window_id,page_no,index_pk,keyword,position,seen_at,observed_detail_url,hit_status,error_msg)
                         VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(window_id,page_no,index_pk)
                         DO UPDATE SET position=excluded.position,seen_at=excluded.seen_at""",
@@ -358,7 +372,7 @@ class Repository:
                             (pk, self._direct_key(r))).fetchall()
                     for target, in targets:
                         self._link_target(pk, target, window, r, stamp)
-            if page.is_last and total is not None and total > 0:
+            if page.is_last and total is not None and total > 0 and not (web_raw or web_eof):
                 distinct = execute("SELECT count(DISTINCT index_pk) FROM query_hits WHERE window_id=?",
                                    (window_id,)).fetchone()[0]
                 if distinct < total or (isinstance(page, CyolPage) and distinct != total):
@@ -371,11 +385,13 @@ class Repository:
                     last_provider_id=excluded.last_provider_id,status='succeeded',fetched_at=excluded.fetched_at""",
                     (window_id, number, len(ids), fingerprint, ids[0] if ids else None, ids[-1] if ids else None, stamp))
             state = json.dumps(page.next_page_state, ensure_ascii=False) if page.next_page_state is not None else None
+            partial = isinstance(page, WebPage) and page.status == "partial_capacity"
             execute("""UPDATE windows SET next_page_no=max(next_page_no,?),updated_at=?,
                     pagination_state_json=?,reported_hits=?,page_size=coalesce(?,page_size),
-                    error_msg=NULL,next_retry_at=NULL,retry_count=0,
-                    status=CASE WHEN ? THEN 'succeeded' ELSE status END WHERE window_id=?""",
-                    (number + 1, stamp, state, total, page.page_size, page.is_last, window_id))
+                    error_msg=?,next_retry_at=NULL,retry_count=0,
+                    status=CASE WHEN ? THEN 'partial_capacity' WHEN ? THEN 'succeeded' ELSE status END WHERE window_id=?""",
+                    (number + 1, stamp, state, total, page.page_size,
+                     "Search results exceed accessible pages" if partial else None, partial, page.is_last, window_id))
 
     def _detail_windows(self, index_pk, plan_id):
         # Resolve only plans without a public link. Existing direct links may
@@ -541,6 +557,8 @@ class Repository:
             eligible = (result.fetch_status == TaskStatus.SUCCEEDED and s is result.latest
                         and s.page_class == "article")
             parse_status = "pending" if eligible else "unavailable"
+            if s is result.latest and result.error == "external_host_redirect":
+                parse_status = "needs_review"
             digest = s.raw_path.name.split(".")[0]
             row = execute("""INSERT INTO snapshots(target_id,content_hash,raw_path,encoding,
                 status_code,final_url,page_class,tls_insecure_fallback,parse_status,fetched_at)
@@ -660,7 +678,8 @@ class Repository:
                       (result.parser_name, result.parser_version, snapshot_id)).fetchone()
         if not row:
             raise ValueError("Unknown snapshot")
-        source_id = next((s for s in (source_id, result.source_id) if s and s != "ringdata"), row["source_id"])
+        if source_id is None:
+            source_id = result.source_id if result.source_id and result.source_id != "ringdata" else row["source_id"]
         if source_id == "people_daily":
             self._retire_auth(row[0], snapshot_id)
         if carrier is None:
@@ -1107,10 +1126,9 @@ class Repository:
 
     def snapshots_for_parse(self, plan_id, source, pending=False):
         return self.db.execute(self._parse_tasks + """
-            SELECT s.*,i.index_pk,i.observed_detail_url,i.detail_url,i.title_raw,i.carrier,i.publisher_raw,i.provider_id,i.date_raw,i.edition_raw,i.summary_raw,
-                   CASE WHEN i.source_id='ringdata' THEN coalesce(t.parsed_source,i.source_id)
-                        ELSE i.source_id END AS source_id,
-                   CASE WHEN i.source_id IN ('ringdata',t.parsed_source) THEN nullif(t.parsed_carrier,'unknown')
+            SELECT s.*,i.index_pk,i.observed_detail_url,i.detail_url,i.original_url,i.title_raw,i.carrier,i.publisher_raw,i.provider_id,i.date_raw,i.edition_raw,i.summary_raw,
+                   i.source_id,
+                   CASE WHEN i.source_id=t.parsed_source THEN nullif(t.parsed_carrier,'unknown')
                         ELSE t.verify_carrier END AS verified,
                    EXISTS (SELECT 1 FROM record_targets r JOIN index_records owner USING(index_pk)
                            WHERE r.target_id=s.target_id AND r.verified_snapshot_id=s.snapshot_id

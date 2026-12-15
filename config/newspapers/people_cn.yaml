@@ -1,0 +1,12 @@
+source_id: people_cn
+search_url: http://search.people.cn/search-platform/front/search
+allowed_domains: [people.com.cn]
+page_size: 10
+is_fuzzy: false
+sort_type: 0
+search_type: 0
+capabilities:
+  supports_date_filter: true
+  supports_sort: true
+  pagination_type: page
+  requires_browser: false

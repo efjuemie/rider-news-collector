@@ -18,10 +18,15 @@ def _field(root, xpath):
     return str(value).strip() or None
 
 
-def extract(text: str, url: str, templates: list[dict]) -> ParseResult | None:
+def extract(text: str, url: str, templates: list[dict], source_id=None) -> ParseResult | None:
     host = urlsplit(url).hostname or ""
     missed = None
     for tpl in templates:
+        scope = tpl.get("source_scope") or tpl.get("only_source")
+        if scope and scope != source_id:
+            continue
+        if tpl.get("source_id") == "people_cn" and host == "data.people.com.cn":
+            continue
         if tpl.get("verified") is not True or not any(
             host == d or host.endswith("." + d) for d in tpl["domains"]
         ):

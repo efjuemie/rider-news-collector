@@ -5,6 +5,8 @@ from rich.table import Table
 
 from .db.repository import now
 from .db.schema import utc_stamp
+from .index.newspapers.people_cn import classify_people_cn_provenance
+from .index.newspapers.web_common import extract_iso_date
 
 
 def collection_status(metrics, sources, stats):
@@ -69,8 +71,38 @@ def plan_status_summary(repo, plan_id):
                 stop_reason=last[1] if last else None)
 
 
+def people_cn_provenance_summary(repo, plan_id):
+    rows = repo.db.execute(repo.scope + """
+        SELECT i.index_pk,coalesce(nullif(trim(l.publisher_raw),''),i.publisher_raw),a.source_raw,
+               coalesce(l.article_url,i.original_url),coalesce(l.date_raw,i.date_raw),
+               v.target_id,v.source_rank
+        FROM items i LEFT JOIN links l USING(index_pk)
+        LEFT JOIN accepted_links v USING(index_pk,target_id)
+        LEFT JOIN articles a USING(article_id)
+        WHERE i.source_id='people_cn'
+        ORDER BY i.index_pk,v.article_id IS NULL,l.target_id""", (plan_id,))
+    grouped, by_provenance, by_year = {}, {}, {}
+    previous = None
+    for pk, publisher, source, url, raw_date, target, rank in rows:
+        category = classify_people_cn_provenance(publisher, source, url)
+        day = extract_iso_date(raw_date)
+        year = day[:4] if day else "unknown"
+        for mapping, key in ((grouped, (category, year)), (by_provenance, category), (by_year, year)):
+            stats = mapping.setdefault(key, dict(indexed_records=0, accepted_articles=0,
+                                                 earliest_date=None, latest_date=None))
+            stats["indexed_records"] += int(pk != previous)
+            stats["accepted_articles"] += int(rank == 1)
+            if day:
+                stats["earliest_date"] = min(stats["earliest_date"] or day, day)
+                stats["latest_date"] = max(stats["latest_date"] or day, day)
+        previous = pk
+    return dict(rows=[dict(provenance_class=category, year=year, **stats)
+                      for (category, year), stats in sorted(grouped.items())],
+                by_provenance=by_provenance, by_year=by_year)
+
+
 def plan_audit_summary(repo, plan_id):
-    return dict(plan_status_summary(repo, plan_id), window_status=repo.window_stats(plan_id),
+    summary = dict(plan_status_summary(repo, plan_id), window_status=repo.window_stats(plan_id),
                 attempts=[{k: row[k] for k in row.keys() if row[k] is not None}
                           for row in repo.db.execute(repo.scope + """, owners AS (
                     SELECT source_id,'index' AS stage,window_id AS ref_id FROM windows WHERE plan_id=?1
@@ -87,6 +119,9 @@ def plan_audit_summary(repo, plan_id):
                     WHERE a.execution_id IN (
                         SELECT execution_id FROM executions WHERE plan_id=?1)
                     GROUP BY t.source_id,t.stage,a.error_type,auth_reason""", (plan_id,))])
+    if "people_cn" in repo.plan_sources(plan_id):
+        summary["people_cn_provenance"] = people_cn_provenance_summary(repo, plan_id)
+    return summary
 
 
 def render(summary):
@@ -109,4 +144,10 @@ def render(summary):
             console.print(data["stages"])
     if "attempts" in summary:
         console.print({k: summary[k] for k in ("window_status", "quality_counts", "attempts")})
+    if "people_cn_provenance" in summary:
+        table = Table("Provenance", "Year", "Indexed", "Accepted", "Earliest", "Latest", title="people_cn")
+        for row in summary["people_cn_provenance"]["rows"]:
+            table.add_row(row["provenance_class"], row["year"], str(row["indexed_records"]),
+                          str(row["accepted_articles"]), row["earliest_date"] or "-", row["latest_date"] or "-")
+        console.print(table)
 

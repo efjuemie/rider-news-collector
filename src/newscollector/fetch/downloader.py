@@ -1,4 +1,5 @@
 import asyncio
+import html
 import ssl
 import socket
 from contextlib import nullcontext
@@ -13,7 +14,7 @@ import httpx
 from ..archive import HtmlArchive, decompress_http_body
 from ..config import Fetch
 from ..db.schema import TaskStatus, utc_stamp
-from ..index.importer import has_credentials
+from ..index.importer import AUTH_DIAGNOSTIC, has_credentials
 from ..index.newspapers.people_daily import checked_document
 from ..index.ringdata_cdp import AuthRequiredError
 from .classifier import classify_page
@@ -188,7 +189,7 @@ class AsyncDownloader:
             finally:
                 self.slots.release()
 
-    async def download(self, url: str, *, fallback=60, defer=False) -> FetchResult:
+    async def download(self, url: str, *, fallback=60, defer=False, allowed_url=None) -> FetchResult:
         if has_credentials(url):
             raise ValueError("Sensitive URL")
         result = FetchResult()
@@ -197,6 +198,10 @@ class AsyncDownloader:
         redirects = 0
         while result.attempts - redirects < self.config.max_attempts:
             self._check_abort()
+            if allowed_url and not allowed_url(current):
+                result.fetch_status = TaskStatus.NEEDS_REVIEW
+                result.error = "external_host_redirect"
+                break
             result.attempts += 1
             try:
                 received = await self._request(current, insecure, fallback, defer, result)
@@ -218,7 +223,11 @@ class AsyncDownloader:
                     insecure = used_fallback = True
                 continue
             self._check_abort()
-            if has_credentials(str(response.url)) or has_credentials(response.headers.get("location")):
+            external = False
+            if allowed_url and response.next_request:
+                destination = response.next_request.url
+                external = not allowed_url(str(destination.copy_with(username=None, password=None, query=None, fragment=None)))
+            if has_credentials(str(response.url)) or (not external and has_credentials(response.headers.get("location"))):
                 result.fetch_status = TaskStatus.WAITING_AUTH
                 result.error = "Sensitive URL"
                 break
@@ -229,6 +238,20 @@ class AsyncDownloader:
                 data = b""
             decoded = decode_html(data, response.headers.get("Content-Type", ""))
             code = response.status_code
+            if external:
+                result.fetch_status = TaskStatus.NEEDS_REVIEW
+                result.error = "external_host_redirect"
+                # The response belongs to the last official URL. Never persist Location.
+                secrets = [destination.username, destination.password]
+                secrets.extend(value for key, value in destination.params.multi_items()
+                               if has_credentials("?" + key + "="))
+                bodies = (decoded.text, html.unescape(decoded.text))
+                echoed = any(has_credentials(body) or AUTH_DIAGNOSTIC.search(body)
+                             or any(value and value in body for value in secrets) for body in bodies)
+                if not error and not echoed:
+                    path = await asyncio.to_thread(self._archive, raw, coding)
+                    result.snapshots.append(Snapshot(path, decoded, code, str(response.url), "redirect", insecure))
+                break
             if response.url.host == "data.people.com.cn":
                 try:
                     if code == 401:

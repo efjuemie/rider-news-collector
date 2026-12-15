@@ -1,0 +1,53 @@
+# 四家官方网站检索与正文探测记录
+
+依据 2026-12-15 调度方提供的只读实测结果整理。W1 仅实现人民网，其余三站为 W2 设计依据。下列命中量均为检索端当时的返回值，不能推断可访问页数、已采集正文数或报纸覆盖率。未提供的入口跳转、字符集、页尾行为和容量上限均保留为待核实项。
+
+## SourceCapabilities 对照
+
+| source_id | supports_date_filter | supports_sort | pagination_type | page_size | max_pages / display_cap | supports_direct_fulltext | requires_browser |
+|---|---|---|---|---:|---|---|---|
+| people_cn | 是 | 是，时间倒序 | page | 10 | 未实测，默认不设 | 否，另取原文 | 否 |
+| xinhua_net | 未知 | 有时间排序参数，结果未核实 | page（路由） | 未知 | 未知 | 未知 | 待可见会话验证 |
+| chinanews | 是 | 时间排序 | page | 10 | 未知 | 否，另取原文 | 检索无需 |
+| cctv_web | 无任意起止日 | 是，时间倒序 | page | 未知 | 未知 | 否，另取原文 | 检索无需 |
+
+### 人民网 · people_cn
+
+入口 `http://search.people.cn/s`。页面参数 `st=1` 对应新闻标签，实际为 `type=1, sortType=2, isFuzzy=true`。没有证据确认 `_` 的含义，直连请求不需要它，也不固定时间戳。HTTPX 直连 POST `http://search.people.cn/search-platform/front/search` 返回 HTTP 200、UTF-8 JSON。请求头为 `Content-Type: application/json`、`Origin: http://search.people.cn` 和上述入口作为 Referer。
+
+| 请求字段 | W1 选择及实测依据 |
+|---|---|
+| key / page / limit | 原关键词、从 1 开始的页码、10 |
+| hasTitle / hasContent / belongsId | true / true / 空数组 |
+| isFuzzy | false 精确短语。极低概率词 `zqxvkm987654不存在词` 返回 0，打开模糊匹配后返回 745725，存在单字误命中 |
+| type | 0 全网，含主站、地方频道和人民日报转载。2 对“外卖骑手”返回 0 |
+| sortType | 0 按 displayTime 倒序，1 和 2 均非时间倒序 |
+| startTime / endTime | 北京时间 Unix 毫秒，0 表示无界。实现用起日零时至排他结束日零时前 1 毫秒，并本地复核日期 |
+
+2025 年 1 月窗口返回 611 条，所见 displayTime 均在当月，来源包括“人民网－人民日报”“人民网－《人民日报》”“人民网－河北频道”。精确词“外卖骑手”全时段返回 7700 条，2020–2024 年分别返回 0、77、921、915、861 条。索引可能从 2021 年末附近开始，单词零命中不能证明该年没有报道。
+
+成功响应为 `code="0"`，data 含 total、size、current、pages、records。零命中同时核对 total=0、pages=0 和空数组。按页码与计数判断末页，拒绝重复页、游标停滞和缺记录的矛盾响应。超过阈值按时间窗口二分，较新窗口先行，单日仍超限记 partial_capacity。验证码、限流、空壳、非零代码均不能确认零命中。
+
+记录含 id、contentId、title、url、originName、belongsName、displayTime、inputTime、author、content、hasVideo、hasImg、domain、source、originalName、subtitle、pretitle。标题与摘要可含 em 高亮，content 仅供摘要。正文限 people.com.cn 及其官方子域，排除旧图文数据库 data.people.com.cn。现代 /n1/、/n2/ 页面为 UTF-8，标题 h1，正文 #rm_txt_zw 或 .rm_txt_con，.channel 或 .col-1-1 含时间及来源，meta 可见 publishdate、source、contentid。2021 年还见 GB18030/GBK、.rm_txt_con、#rwb_zw 与 .box_con。
+
+网站转载仍记 people_cn、website。仅 paper.people.com.cn 的 /rmrb/ 或 /rmrbhwb/ 原页并有版次证据才标 newspaper。稿源依据正文来源和列表出版者分层，不能用域名或正文提及代替。审计口径见 [人民网覆盖记录](people-cn-pd-coverage.md)。
+
+### 新华网 · xinhua_net（W2-1）
+
+Vite/React 入口 `https://so.news.cn/#search/<searchFields>/<keyword>/<curPage>/<sortField>`，0 分别表示全文和按时间排序。脚本与网络记录确认 GET `https://so.news.cn/getNews?lang=cn&curPage=1&searchFields=0&sortField=0&keyword=...`，前端期待 code === 200 与 content。
+
+直接 HTTPX 和自动化 Playwright Chrome 各一次均收到 HTTP 403、openresty/1.27.1.1、“当前用户较多，请稍后重试”。连续两次后停止。没有有效结果样本，不能推断日期筛选、时间方向、翻页终点、空结果、正文选择器或编码。W2-1 需用户可见的隔离浏览器 CDP（`--config config/rider_four_websites.yaml --port 9232`）或非自动化会话复核。不得在受限会话外循环重试。
+
+### 中国新闻网 · chinanews（W2-2）
+
+已验证入口为表单 POST `https://sou.chinanews.com.cn/search/news`，HTTPX 返回 200。字段为 q、searchField=all、sortType=time、dateType=all 或 custom、startDate 与 endDate（YYYY-MM-DD）、channel=all、空 editor、shouQiFlag=show、pageNum=1。2020 全年自定义窗口返回 317 条，全时段为 2335 条，可按日期二分。
+
+页面内嵌 docArr 数组含 unique_id、title、url、pubtime、createtime、primary_channel、content_without_tag、thumbnail_file。另有 totalNum、pageSize=10、pageNum，可据此推算末页，尚未验证末页行为。零结果需核对 totalNum=0 与“没有找到相关内容”。正文 .left_zw，时间和来源 .left-t / .left-time。旧页或混合编码交由 fetch/encoding.py 判定，列表字段不可冒充正文。
+
+### 央视网文字新闻 · cctv_web（W2-3）
+
+HTTPX GET `https://search.cctv.com/search.php?qtext=...&type=web&sort=date&datepid=1&channel=&vtime=-1&page=1` 返回 200。实测时间倒序，页面显示“共1650条”。链接形如 `link_p.php?targetpage=<编码后的原文地址>`，解码后仍需核验主机。零结果同时出现“抱歉，没有找到‘…’的相关网页结果”（页面使用中文双引号）及 .outer li 数量为 0。末页、编码及实际可访问上限未核实。
+
+datepid 的 1 至 5 依次为不限、一天、一周、一月、一年内，无自选区间。按倒序扫描并在本地过滤，过新的记录跳过，置顶或单页乱序不能触发早停。确认时间单调且越过下界后方可停止。遇容量限制记录最早可达日期与 partial_capacity。
+
+jingji.cctv.com、news.cctv.com 和带完整实录的 v.cctv.com 可见 h1、#content_area / .content_area、.info（来源与时间）和 meta source、contentid。部分 news.cctv.com 的 ARTI…shtml 仅含视频，#content_area 和 #text_area 均为空。须按正文证据判断，可保留完整文字实录，纯视频记不可用，禁止用简介补齐。

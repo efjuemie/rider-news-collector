@@ -118,10 +118,18 @@ def _publication_time(node):
     return False
 
 
-def metadata(root):
+def _people_body(node):
+    return any(el.tag == "p" or el.get("itemprop") == "articleBody"
+               or el.get("id") in ("rm_txt_zw", "rwb_zw", "ozoom", "FontZoom")
+               or {"rm_txt_con", "box_con"}.intersection(el.get("class", "").split())
+               for el in (node, *node.iterancestors()))
+
+
+def metadata(root, *, source_id=None):
     date = source = None
+    people = source_id == "people_cn"
     for meta in root.xpath("//meta[@content]"):
-        if _secondary(meta):
+        if _secondary(meta) or (people and _people_body(meta)):
             continue
         key = (meta.get("property") or meta.get("name") or meta.get("itemprop") or "").lower()
         value = meta.get("content").strip()
@@ -139,6 +147,19 @@ def metadata(root):
     for node in root.xpath("//time[@datetime]"):
         if not _secondary(node) and not _update_label(node) and _publication_time(node):
             date = date or node.get("datetime").strip()
+    if people:
+        for node in root.xpath("//body//*[@class]"):
+            if not {"channel", "col-1-1"}.intersection(node.get("class").split()):
+                continue
+            if _people_body(node) or _secondary(node):
+                continue
+            line = "".join(t for t in node.xpath(".//text()[not(ancestor::script or ancestor::style)]")
+                           if not _people_body(t.getparent()))
+            if match := re.search(r"来源\s*[:：]\s*([^|｜]+)", line):
+                source = source or match[1]
+            if match := re.match(r"\s*(\d{4}[-年/.]\d{1,2}[-月/.]\d{1,2}日?(?:\s*\d\d?:\d\d(?::\d\d)?)?)", line):
+                date = match[1]
+        return date or None, clean_source(source)
     for node in root.xpath("//body//*[not(self::script or self::style) and not(ancestor::footer)]"):
         if not (node.text or "").strip().startswith(("来源", "发布时间", "发布日期", "日期")):
             continue
@@ -154,11 +175,12 @@ def metadata(root):
         ):
             if match := re.match(r"(?:发布时间|发布日期|日期)\s*[:：]\s*(\d{4}[-年/.]\d{1,2}[-月/.]\d{1,2}日?(?:\s+\d\d?:\d\d(?::\d\d)?)?)", label):
                 date = date or match[1]
-    return date or None, clean_source(source)
+    return date or None, clean_source(source, preserve_spaces=False)
 
 
-def clean_source(value):
+def clean_source(value, *, preserve_spaces=True):
     if not value:
         return None
     value = re.sub(r"^\s*来源\s*[:：]\s*", "", value.strip())
-    return re.split(r"[。.,，;；\s|｜()（）]", value, maxsplit=1)[0][:30] or None
+    separator = r"[。.,，;；|｜()（）]" if preserve_spaces else r"[。.,，;；\s|｜()（）]"
+    return re.split(separator, value, maxsplit=1)[0][:30].strip() or None

@@ -1,18 +1,33 @@
 from .base import BaseNewspaperAdapter
 from .cyol import CyolAdapter
 from .gmw import GmwAdapter
+from .people_cn import PeopleCnAdapter
 from .people_daily import PeopleDailyAdapter
 from .workercn import WorkerCNAdapter
 
-_ADAPTERS = {
+_NEWSPAPER_ADAPTERS = {
     WorkerCNAdapter.source_id: WorkerCNAdapter,
     PeopleDailyAdapter.source_id: PeopleDailyAdapter,
     CyolAdapter.source_id: CyolAdapter,
     GmwAdapter.source_id: GmwAdapter,
 }
+_WEBSITE_ADAPTERS = {PeopleCnAdapter.source_id: PeopleCnAdapter}
+_ADAPTERS = {**_NEWSPAPER_ADAPTERS, **_WEBSITE_ADAPTERS}
 
 
 def list_sources() -> list[str]:
+    return list(_NEWSPAPER_ADAPTERS)
+
+
+def list_website_sources() -> list[str]:
+    return list(_WEBSITE_ADAPTERS)
+
+
+def is_website_source(source_id: str) -> bool:
+    return source_id in _WEBSITE_ADAPTERS
+
+
+def list_all_sources() -> list[str]:
     return list(_ADAPTERS)
 
 

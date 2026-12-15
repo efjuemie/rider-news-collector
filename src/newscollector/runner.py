@@ -22,7 +22,8 @@ from .fetch.downloader import AsyncDownloader, Snapshot, utc_now
 from .fetch.encoding import decode_archived
 from .index.base import IndexRecordInput, PaginationDrift
 from .index.importer import has_credentials, safe_diagnostic, safe_inspect_url, valid_url
-from .index.newspapers import get_adapter
+from .index.newspapers import get_adapter, is_website_source
+from .index.newspapers.web_common import WebNewsAdapter, WebPage
 from .index.newspapers.gmw import GmwAdapter
 from .index.newspapers.people_daily import PeopleDailyAdapter
 from .index.planner import Window, decide_window_plan
@@ -37,6 +38,13 @@ def _parse(cfg, adapter, row, decoded, url):
     identity_url = row["observed_detail_url"] or row["detail_url"] or url
     if adapter is None:
         parsed = parse_html(decoded.text, url, row["title_raw"], cfg.templates)
+    elif isinstance(adapter, WebNewsAdapter):
+        record = IndexRecordInput(row["provider_id"], row["title_raw"], provider=source, source_id=source,
+                                  original_url=row["original_url"] if "original_url" in row.keys() else identity_url,
+                                  detail_url=row["detail_url"], publisher_raw=row["publisher_raw"],
+                                  date_raw=row["date_raw"], summary_raw=row["summary_raw"],
+                                  edition_raw=row["edition_raw"], carrier=row["carrier"])
+        parsed = adapter.parse_article_html(decoded.text, url, row["title_raw"], record=record)
     elif isinstance(adapter, PeopleDailyAdapter) and urlsplit(identity_url).path == "/rmrb/pd.html":
         record = IndexRecordInput(row["provider_id"], row["title_raw"], detail_url=identity_url,
                                   publisher_raw=row["publisher_raw"], date_raw=row["date_raw"],
@@ -53,6 +61,8 @@ def _parse(cfg, adapter, row, decoded, url):
     encoding_errors = {"encoding_ambiguous", "high_mojibake", "high_replacement_rate"}
     if not parsed.body_text.strip() or encoding_errors.intersection(decoded.warnings):
         parsed.quality_status = "needs_review"
+    if isinstance(adapter, WebNewsAdapter):
+        return parsed, parsed.carrier
     carrier = row["verified"] or row["carrier"]
     if carrier != "website":
         if parsed.carrier == "website":
@@ -82,7 +92,7 @@ def reparse(repo, cfg, plan_id=None, source=None):
                 key = (row["snapshot_id"], row["index_pk"])
                 if key in seen:
                     continue
-                provenance = row["source_id"]
+                provenance = sid
                 if provenance not in adapters:
                     adapters[provenance] = get_adapter(provenance, config=cfg)
                 adapter = adapters[provenance]
@@ -353,14 +363,22 @@ async def _index(repo, pid, source, adapter, stop, stats, delay, retries, search
                 error_msg=NULL,next_retry_at=NULL,retry_count=0 WHERE window_id=?""",
                             (json.dumps(cursor), now(), key))
             return True
+        if status == "partial_capacity":
+            repo.db.execute("""UPDATE windows SET status='partial_capacity',reported_hits=coalesce(?,reported_hits),
+                error_msg=?,updated_at=? WHERE window_id=?""",
+                            (page.reported_hits, getattr(page, "error_msg", None), now(), key))
+            return True
         if status != "succeeded":
-            retries.failure("index", key, ValueError(status), row["retry_count"], status,
+            error = getattr(page, "error_msg", None) or status
+            retries.failure("index", key, ValueError(error), row["retry_count"], status,
                             getattr(page, "next_page_state", None), getattr(page, "response_url", None) or search_url,
                             (getattr(page, "headers", None) or {}).get("Retry-After", ""))
             return True
         if number == 1 and state is None:
             search = json.loads(repo.db.execute("SELECT config_json FROM plans WHERE plan_id=?", (pid,)).fetchone()[0])["search"]
             caps = adapter.capabilities()
+            if isinstance(page, WebPage) and page.observed_cap:
+                caps = replace(caps, display_cap=min(caps.display_cap or page.observed_cap, page.observed_cap))
             if not caps.page_size and page.page_size:
                 caps = replace(caps, page_size=page.page_size)
             hits = page.reported_hits
@@ -368,13 +386,17 @@ async def _index(repo, pid, source, adapter, stop, stats, delay, retries, search
                 hits = getattr(page, "raw_total", None)
             decision = decide_window_plan(window, hits, caps, min(search["split_threshold"],
                                                                   search["reported_display_cap"]))
-            if decision == "partial_capacity":
+            if decision == "partial_capacity" and not isinstance(page, WebPage):
                 repo.db.execute("""UPDATE windows SET status='partial_capacity',reported_hits=?,
                     updated_at=? WHERE window_id=?""", (hits, now(), key))
                 return True
             if len(decision) == 2:
                 repo.split_window(key, hits)
                 return True
+            if decision == "partial_capacity" and not page.observed_cap:
+                page = replace(page, status="partial_capacity", next_page_state=None)
+        if isinstance(page, WebPage) and page.observed_cap and not page.next_page_state:
+            page = replace(page, status="partial_capacity")
         if source in ("workercn_grrb", "gmw_gmrb"):
             invalid = getattr(page, "invalid_dates", ())
             page = replace(page, records=[r if pos in invalid else replace(r, original_url=r.original_url or r.detail_url)
@@ -583,7 +605,8 @@ async def _articles(repo, pid, source, adapter, execution, stop, limit, stats, d
                             (utc_stamp(deadline), key))
             return False
         try:
-            fetched = await downloader.download(url, fallback=retries.delay(count), defer=True)
+            options = {"allowed_url": adapter.allowed_url} if isinstance(adapter, WebNewsAdapter) else {}
+            fetched = await downloader.download(url, fallback=retries.delay(count), defer=True, **options)
             if retries.fatal():
                 return True
             if fetched.fetch_status == "waiting_auth":
@@ -682,10 +705,15 @@ async def run_plan(repo, cfg, plan_id, *, sources=None, resume=False, stop_event
             search_url = cfg.newspapers.get(source, {}).get("search_url")
             async with AsyncExitStack() as stack:
                 options = {"cdp_url": cdp_url} if source == "people_daily" else {}
+                if is_website_source(source):
+                    options["cdp_url"] = cdp_url or cfg.newspapers[source].get("cdp_url")
                 if source == "gmw_gmrb" and cfg.newspapers.get(source, {}).get("cdp_url"):
                     options["cdp_url"] = cfg.newspapers[source]["cdp_url"]
                 adapter = (adapter_factory(source) if adapter_factory else
                            get_adapter(source, config=cfg, **options))
+                if isinstance(adapter, WebNewsAdapter):
+                    adapter.stop_event = stop
+                    adapter.abort_check = retries.fatal
                 if isinstance(adapter, PeopleDailyAdapter):
                     adapter.abort_check = retries.fatal
                     adapter.defer_detail_archive = True

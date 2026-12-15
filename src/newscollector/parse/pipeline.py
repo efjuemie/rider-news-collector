@@ -22,6 +22,9 @@ def _title_key(value):
 
 def _titles_match(result, index_title):
     expected, main = _title_key(index_title), _title_key(result.title)
+    website = result.source_id in ("people_cn", "xinhua_net", "chinanews", "cctv_web")
+    if website and re.findall(r"\d+", expected) != re.findall(r"\d+", main):
+        return False
     prefix = r"^【(?:一线|观察|快讯|评论|工会服务|娘家人暖心事|人文茶座|人民论坛|今日谈|民生观)】(?=.*\w.*\w)"
     if bool(re.match(prefix, expected)) != bool(re.match(prefix, main)):
         expected, main = re.sub(prefix, "", expected), re.sub(prefix, "", main)
@@ -32,7 +35,8 @@ def _titles_match(result, index_title):
            for subtitle in ("", _title_key(result.subtitle))):
         return True
     # Numbered paper URLs can point to an adjacent story with similar wording.
-    if (result.source_id in ("workercn_grrb", "gmw_gmrb") or "【" in expected or "【" in main
+    if (website or result.source_id in ("workercn_grrb", "gmw_gmrb")
+            or "【" in expected or "【" in main
             or re.findall(r"\d+", expected) != re.findall(r"\d+", main)):
         return False
     return (result.title in index_title or index_title in result.title
@@ -73,7 +77,8 @@ def _grade(result: ParseResult, index_title: str | None, headings: set[str]) -> 
 
 
 def parse_html(text: str, url: str, index_title: str | None = None,
-               templates: list[dict] | None = None, encoding_warnings: list[str] | None = None) -> ParseResult:
+               templates: list[dict] | None = None, encoding_warnings: list[str] | None = None,
+               *, source_id: str | None = None) -> ParseResult:
     try:
         root = html.document_fromstring(re.sub(r"^\s*<\?xml[^>]*\?>", "", text))
     except (etree.ParserError, ValueError):
@@ -83,10 +88,10 @@ def parse_html(text: str, url: str, index_title: str | None = None,
     if not text:
         status = "needs_review" if "summary_only" in warnings else "unavailable"
         return ParseResult("trafilatura", trafilatura_engine.VERSION, quality_status=status, quality_warnings=warnings)
-    date, source = metadata(root)
+    date, source = metadata(root, source_id=source_id)
     headings = {node.text_content().strip() for node in root.xpath("//title|//h1")}
     best, score = ParseResult("trafilatura", trafilatura_engine.VERSION), (-1, 0)
-    for name, engine, args in (("template", template_engine, (templates or [],)),
+    for name, engine, args in (("template", template_engine, (templates or [], source_id)),
                                ("trafilatura", trafilatura_engine, ()), ("gne", gne_engine, ())):
         try:
             candidate = engine.extract(text, url, *args)
@@ -95,6 +100,8 @@ def parse_html(text: str, url: str, index_title: str | None = None,
             continue
         if candidate is None:
             continue
+        if source_id:
+            candidate.source_id = source_id
         if {"template_miss", "image_only"}.intersection(candidate.quality_warnings):
             best = candidate
             break
@@ -106,6 +113,9 @@ def parse_html(text: str, url: str, index_title: str | None = None,
     best.quality_warnings.extend(warnings)
     if best.quality_status == "accepted" and {"encoding_ambiguous", "high_mojibake", "high_replacement_rate"}.intersection(warnings):
         best.quality_status = "needs_review"
-    best.published_at_raw = best.published_at_raw or date
-    best.source_raw = clean_source(best.source_raw) or source
+    if source_id == "people_cn":
+        best.published_at_raw, best.source_raw = date, source
+    else:
+        best.published_at_raw = best.published_at_raw or date
+        best.source_raw = clean_source(best.source_raw, preserve_spaces=False) or source
     return best
