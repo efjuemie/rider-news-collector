@@ -1,8 +1,9 @@
 import asyncio
 import ssl
+import socket
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import unquote_plus, urlsplit
@@ -11,7 +12,10 @@ import httpx
 
 from ..archive import HtmlArchive, decompress_http_body
 from ..config import Fetch
-from ..db.schema import TaskStatus
+from ..db.schema import TaskStatus, utc_stamp
+from ..index.importer import has_credentials
+from ..index.newspapers.people_daily import checked_document
+from ..index.ringdata_cdp import AuthRequiredError
 from .classifier import classify_page
 from .encoding import Decoded, decode_html
 
@@ -28,14 +32,19 @@ def canonicalize_url(url: str) -> str:
     return parts._replace(query="&".join(kept), fragment="").geturl()
 
 
-def _cooldown(value: str) -> float:
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
+def _cooldown(value, current, fallback):
+    value = value.strip()
     try:
-        return max(0, int(value))
-    except ValueError:
-        try:
-            return max(0, (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds())
-        except (TypeError, ValueError, OverflowError):
-            return 60
+        if value.isascii() and value.isdigit():
+            return current + timedelta(seconds=int(value))
+        deadline = parsedate_to_datetime(value)
+        return max(current, deadline.replace(tzinfo=deadline.tzinfo or timezone.utc).astimezone(timezone.utc))
+    except (TypeError, ValueError, OverflowError):
+        return current + timedelta(seconds=fallback) if fallback is not None else None
 
 
 def _tls_error(exc: BaseException) -> bool:
@@ -64,6 +73,7 @@ class FetchResult:
     snapshots: list[Snapshot] = field(default_factory=list)
     error: str | None = None
     next_retry_at: str | None = None
+    requests_sent: int = 0
 
     @property
     def latest(self) -> Snapshot | None:
@@ -81,10 +91,17 @@ class Host:
         self.slots = asyncio.Semaphore(concurrency)
         self.gate = asyncio.Lock()
         self.ready = 0.0
+        self.cooldown = None
+
+
+class DownloadAborted(Exception):
+    pass
 
 
 class AsyncDownloader:
-    def __init__(self, config: Fetch, archive: HtmlArchive, transport=None):
+    def __init__(self, config: Fetch, archive: HtmlArchive, transport=None, *, clock=utc_now, abort_check=None):
+        self.abort_check = abort_check
+        self.clock = clock
         self.config = config
         self.archive = archive
         self.slots = asyncio.Semaphore(config.global_concurrency)
@@ -103,7 +120,32 @@ class AsyncDownloader:
     async def __aexit__(self, *args):
         await self.client.aclose()
 
-    async def _request(self, url: str, insecure: bool):
+    def cooling_until(self, url):
+        host = self.hosts.get(urlsplit(url).hostname)
+        if host and host.cooldown and host.cooldown > self.clock():
+            return host.cooldown
+
+    def cool(self, url, value="", fallback=60):
+        domain = urlsplit(url).hostname
+        if domain not in self.hosts:
+            self.hosts[domain] = Host(self.config.per_host_concurrency)
+        host = self.hosts[domain]
+        deadline = _cooldown(value, self.clock(), fallback)
+        if deadline is None:
+            return None
+        host.cooldown = max(host.cooldown or deadline, deadline)
+        return utc_stamp(host.cooldown)
+
+    def _check_abort(self):
+        if self.abort_check is not None and self.abort_check():
+            raise DownloadAborted()
+
+    def _archive(self, raw, coding):
+        # The executor may have queued this write before another source failed.
+        self._check_abort()
+        return self.archive.write_bytes(raw, coding)
+
+    async def _request(self, url: str, insecure: bool, fallback, defer, result):
         loop = asyncio.get_running_loop()
         domain = urlsplit(url).hostname
         if domain not in self.hosts:
@@ -112,18 +154,26 @@ class AsyncDownloader:
         async with host.slots:
             async with host.gate:
                 while True:
-                    await asyncio.sleep(max(0, host.ready - loop.time()))
+                    self._check_abort()
+                    deadline = self.cooling_until(url)
+                    if deadline and defer:
+                        return None
+                    delay = (deadline - self.clock()).total_seconds() if deadline else 0
+                    await asyncio.sleep(max(0, host.ready - loop.time(), delay))
                     await self.slots.acquire()
-                    if loop.time() >= host.ready:
+                    if loop.time() >= host.ready and not self.cooling_until(url):
                         break
                     self.slots.release()
                 host.ready = loop.time() + self.config.per_host_min_interval_seconds
             try:
+                self._check_abort()
                 context = httpx.AsyncClient(verify=False, **self.options) if insecure else nullcontext(self.client)
+                result.requests_sent += 1
                 async with context as client, client.stream("GET", url) as response:
-                    if response.status_code == 429:
-                        delay = _cooldown(response.headers.get("Retry-After", "60"))
-                        host.ready = max(host.ready, loop.time() + delay)
+                    code = response.status_code
+                    header = response.headers.get("Retry-After", "")
+                    if code == 429 or (header and (code in (408, 418) or code >= 500)):
+                        response.extensions["retry_at"] = self.cool(url, header, fallback if code == 429 else None)
                     # Mock transports can supply a pre-buffered, already decoded response.
                     if response.is_stream_consumed:
                         return response, response.content, "", None
@@ -138,17 +188,28 @@ class AsyncDownloader:
             finally:
                 self.slots.release()
 
-    async def download(self, url: str) -> FetchResult:
+    async def download(self, url: str, *, fallback=60, defer=False) -> FetchResult:
+        if has_credentials(url):
+            raise ValueError("Sensitive URL")
         result = FetchResult()
         current = url
         insecure = used_fallback = False
         redirects = 0
-        while result.attempts < self.config.max_attempts:
+        while result.attempts - redirects < self.config.max_attempts:
+            self._check_abort()
             result.attempts += 1
             try:
-                response, raw, coding, error = await self._request(current, insecure)
-            except (httpx.HTTPError, ssl.SSLError) as exc:
+                received = await self._request(current, insecure, fallback, defer, result)
+                if received is None:
+                    result.attempts -= 1
+                    result.fetch_status = TaskStatus.RETRY_WAIT
+                    result.next_retry_at = utc_stamp(self.hosts[urlsplit(current).hostname].cooldown)
+                    return result
+                response, raw, coding, error = received
+            except (httpx.HTTPError, ssl.SSLError, ConnectionError, TimeoutError, socket.gaierror) as exc:
                 result.error = str(exc)
+                if not _tls_error(exc):
+                    result.fetch_status = TaskStatus.RETRY_WAIT
                 if insecure:
                     break
                 if _tls_error(exc):
@@ -156,7 +217,11 @@ class AsyncDownloader:
                         break
                     insecure = used_fallback = True
                 continue
-            path = await asyncio.to_thread(self.archive.write_bytes, raw, coding)
+            self._check_abort()
+            if has_credentials(str(response.url)) or has_credentials(response.headers.get("location")):
+                result.fetch_status = TaskStatus.WAITING_AUTH
+                result.error = "Sensitive URL"
+                break
             try:
                 data = decompress_http_body(raw, coding)
             except ValueError as exc:
@@ -164,8 +229,19 @@ class AsyncDownloader:
                 data = b""
             decoded = decode_html(data, response.headers.get("Content-Type", ""))
             code = response.status_code
+            if response.url.host == "data.people.com.cn":
+                try:
+                    if code == 401:
+                        raise AuthRequiredError()
+                    await asyncio.to_thread(checked_document, data.decode("utf-8-sig", errors="replace"))
+                except AuthRequiredError:
+                    result.fetch_status = TaskStatus.WAITING_AUTH
+                    result.error = "waiting_auth"
+                    break
+            path = await asyncio.to_thread(self._archive, raw, coding)
+            self._check_abort()
             kind = classify_page(url, str(response.url), code, decoded.text)
-            if error and kind not in ("redirect", "rate_limited"):
+            if error and kind in ("article", "js_shell"):
                 kind = "transient_error"
             result.snapshots.append(Snapshot(path, decoded, code, str(response.url), kind, insecure, error))
             result.error = error
@@ -173,22 +249,21 @@ class AsyncDownloader:
             if response.next_request:
                 redirects += 1
                 if redirects > 10:
+                    result.fetch_status = TaskStatus.UNAVAILABLE
                     result.error = "Too many redirects"
                     break
                 current = str(response.next_request.url)
-                result.attempts -= 1
                 continue
             if kind in ("rate_limited", "transient_error"):
                 result.error = error or kind
-                if kind == "rate_limited":
-                    ready = self.hosts[urlsplit(current).hostname].ready
-                    delay = max(0, ready - asyncio.get_running_loop().time())
-                    result.next_retry_at = datetime.fromtimestamp(
-                        datetime.now(timezone.utc).timestamp() + delay, timezone.utc).isoformat()
-                    result.fetch_status = TaskStatus.RETRY_WAIT
+                result.fetch_status = TaskStatus.RETRY_WAIT
+                if kind == "rate_limited" or response.extensions.get("retry_at"):
+                    result.next_retry_at = response.extensions.get("retry_at") or self.cool(
+                        current, response.headers.get("Retry-After", ""), fallback)
                     break
                 continue
             result.fetch_status = {
+                "waiting_auth": TaskStatus.WAITING_AUTH,
                 "article": TaskStatus.SUCCEEDED, "js_shell": TaskStatus.NEEDS_BROWSER,
                 "redirect": TaskStatus.UNAVAILABLE,
                 "home_redirect": TaskStatus.UNAVAILABLE, "not_found": TaskStatus.UNAVAILABLE,

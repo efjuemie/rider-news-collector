@@ -1,0 +1,184 @@
+# rider-news-collector 四报采集稳定性、并发与人民日报加固任务书（v2.0 精简实战版）
+
+基线仓库：`https://github.com/efjuemie/rider-news-collector`（基线提交 `6b63ca43cc43c4052bd1c87a283941617e494187`，既有 529 项测试）  
+运行环境：Windows 10/11（PowerShell 优先，Python 路径保持跨平台兼容）  
+协作模式：Antigravity 按 **O1 → O2 → O3** 严格串行调度 Codex CLI；**本轮仅做增量优化，严禁推倒重写**
+
+---
+
+## 0. Antigravity × Codex CLI 协同与省额度纪律（强制执行）
+
+### 0.1 角色边界与绝对红线
+
+1. **严禁 AI 自行执行真实外网采集**：Codex CLI 仅负责代码修改与 **100% 离线确定性测试**（mock transport + 可控时钟 + 故障注入）；**严禁执行真实 `run` / `resume` 去抓四家报刊历史页面**。所有历史小样本验证（2020/2023/2026-11）、人民日报登录实测及正式全量采集，均在 `README.md` 提供现成 PowerShell 命令，由**用户本人手动运行**。
+2. **冷启动与前缀缓存省额度规范**：
+   - O1 第一步仅检查 `git status`、确认根目录 `AGENTS.md`（**不改动固定静态前缀**），并运行 `& .\.venv\Scripts\python.exe -m pytest -q --tb=short` 验证既有 529 项基线；
+   - **严格按 O1 → O2 → O3 串行推进**，上一里程碑测试全绿后再开下一里程碑（不在单轮对话同时大改 10 个核心模块）；
+   - 严禁读取 `data/`、`logs/`、`.local/`、`exports/` 中的大体积快照或全量日志；测试统一使用 `-q --tb=short` 精准执行；同一问题连续调试失败 2 次即止损输出 ≤50 行诊断说明。
+3. **数据与安全底线**：不替换 SQLite，不删除已成功索引/正文/HTML 归档，不改变既有 `plan` 名称与 26 列 `articles.parquet` 导出契约；严禁记录或导出密码、Cookie 原文及认证令牌；不关闭用户正在使用的 Chrome 窗口。
+
+---
+
+## 1. 已精准定位的源码问题清单（基于基线 `6b63ca4` 实查）
+
+| 编号 | 源码位置 | 现状问题 | 本轮修复目标 | 所属阶段 |
+|---|---|---|---|---|
+| **B01** | `runner.py` `collect()` | 函数开头检测到任意 `waiting_auth` 即直接 `return`，锁死整源（连已完成索引对应的公开正文也不跑） | 解除整源一刀切早退：仅跳过被认证墙阻塞的具体阶段/任务，可访问任务继续跑 | **O1** |
+| **B02** | `runner.py` `_index()` / `_articles()` | 多处异常分支 `return _failure(...)`，导致单篇/单页失败提前终止同来源剩余全部任务；且 `418` 未归入可重试状态 | 区分任务/窗口/来源/DB 故障；单篇失败持久化状态后继续；补齐 `418` / `408` 等瞬时限流分类 | **O1** |
+| **B03** | `runner.py` `collect()` | 必须等全部 `_index()` 无异常结束后才跑 `_articles()`；索引中途停顿则已发现正文滞留 | 改为**页级流式衔接**：每提交 1 页索引，立即允许/唤醒本源正文 worker 消费待办任务 | **O1** |
+| **B04** | `gmw.py` `fetch_page()` & `runner.py` | 跳过区间外过新页达 `max_scan_pages=30` 时借用 `status="retry_wait"`，被 `_index()` 误判为失败中止 | 引入明确的扫描续接进度状态（非失败），持久化下一 `raw_page` 正常继续；补充跨页乱序保护 | **O1** |
+| **B05** | `fetch/downloader.py` & `runner.py` | 调度主要消费 `pending`，`retry_wait` 需人工重置才能补采 | 调度器自动领取已到期（`next_retry_at <= now`）且未超次数的 `retry_wait` 任务，遵循 `Retry-After` | **O1** |
+| **B06** | `runner.py` `collect()` | `--cdp-url` 同时传给 `people_daily` 与 `gmw_gmrb`，导致光明日报去蹭用户登录人民日报的 Chrome 窗口 | 隔离 CDP 作用域：默认仅 `people_daily` 复用 `--cdp-url`，`gmw_gmrb` 保持独立无头（除非显式指定） | **O2** |
+| **B07** | `runner.py` `_articles()` | `for row in targets: await downloader.download(...)` 单报内部逐篇串行，浪费全局/单域并发配置 | 引入**单报内部有界并发 worker 池**，复用共享 `AsyncDownloader` 与原子任务领取，`asyncio.to_thread` 解析 | **O2** |
+| **B08** | `people_daily.py` `_get()` / `_sync_cookies()` | 每次请求都重建 `async_playwright().connect_over_cdp()` 和新 `httpx.AsyncClient`；且在认证校验**之前**就写 `data/html/` 产生登录墙孤儿文件 | 适配器生命周期内复用 `httpx.AsyncClient` 与缓存 Cookie（保留原 domain/path/secure）；**先判定非登录墙再归档** | **O2** |
+| **B09** | `people_daily.py` `_parse()` & `repository.py` `commit_direct_detail()` | 位置型详情 URL 可能漂移，仅靠 0.35 标题相似度偏宽；直接详情解析失败时抛异常，未关联失败快照；存在覆盖旧 `accepted` 风险 | 强化标题+日期+版次+媒体归属身份校验；失败/低质详情保存归档证据标 `needs_review`；**绝不覆盖已有 `accepted` 正文** | **O2** |
+| **B10** | `monitor.py` / `export.py` / `cli.py` | 结束状态易混淆“本次所选来源状态”与“全计划状态”，缺少待重试/冷却/吞吐清晰展示 | 补齐队列、延迟重试、吞吐与分离结束语义展示；保持 26 列 Parquet 导出与旧命令兼容 | **O3** |
+
+开发前先核对本地是否有新于 `6b63ca4` 的改动；核心审阅文件限定为：
+`runner.py`、`downloader.py`、`repository.py`、`schema.py`、`people_daily.py`、`gmw.py`、`pipeline.py`、`config.py`、`cli.py`、`monitor.py`、`export.py` 及 `tests/unit/test_m4_*.py`、`tests/integration/test_m4_resume_and_isolation.py`。
+
+---
+
+## 2. O1 规格：故障隔离、页级解耦、延迟重试与光明日报续接
+
+### 2.1 按影响范围分类异常处理（杜绝“一错杀整源”）
+
+检查 `AsyncDownloader.download()` 返回的完整 `FetchResult` 与所有适配器异常，按影响范围精准处理：
+
+| 异常类型 | 影响范围 | 状态与调度行为 |
+|---|---|---|
+| 连接超时/重置、DNS 临时失败、HTTP `408`/`418`/`5xx` | 单任务 | 标 `retry_wait`，持久化 `next_retry_at`，继续其他任务 |
+| HTTP `429` 或站点明确限流/繁忙 | 对应域名 | 标 `retry_wait`，严格遵循 `Retry-After`（优先于本地退避）更新 `AsyncDownloader` 进程内域名冷却，其他域名继续 |
+| HTTP `404`/`410`、死链、重定向至首页 | 单 URL | 标 `unavailable`，保留记录并继续，不再重试 |
+| 解析异常、乱码、低质量、身份不匹配 | 单解析/详情任务 | 标 `low_quality` / `needs_review`，保留 HTML 快照证据供离线 `reparse`，不导出为 `accepted` |
+| 明确认证墙 / 登录过期（`AuthRequiredError` / `401` / `noaccess()`） | 受影响的需认证阶段/任务 | 标 `waiting_auth`，暂停该认证端点，**不消耗自动重试额度**，其余三报及本源公开/已入库任务继续 |
+| 分页总数漂移、连续重复页指纹、页数异常 | 单个检索窗口 | 保留既有 `pagination_guard` 校验，标 `needs_review` 暂停该窗口，**已提交页的正文任务继续**，其他窗口与来源不受影响 |
+| SQLite I/O 错误、磁盘满、数据库损坏 | 全局 | 立即停止领取新任务并安全退出，保护已提交数据 |
+
+### 2.2 持久化延迟重试与优雅退出规则
+
+- **两层重试边界清晰**：网络层维持既有短立即重试（`fetch.max_attempts=2`）；调度层增加跨轮次持久化延迟重试（默认退避序列 `[15, 60, 180]` 秒 + 20% 抖动，最多自动补采 `3` 次，可配置开关 `retry.auto_enabled`）。
+- **不阻塞 worker、不忙轮询**：未到期 `retry_wait` 任务退回数据库继续处理 `pending`；当只剩未到期 `retry_wait` 时，若最近到期时间在 `max_idle_wait_seconds`（默认 120s，可配）内则异步等待唤醒，否则优雅结束并打印最近可重试时间与 `resume` 命令，**绝不误报 `completed`**。
+- **增量迁移兼容**：若 `windows` / `index_records` 缺少 `next_retry_at` 或调度重试计数列，通过幂等增量 migration 添加（兼容旧库，不清空既有记录，升级后执行 `PRAGMA integrity_check` 与 `PRAGMA foreign_key_check`）。
+
+### 2.3 页级索引—正文解耦与光明日报扫描续接
+
+- **页级衔接（直接拍板）**：同一来源内，每成功提交 1 页索引（沿用单事务提交：索引 + `query_hits` + 目标 + `index_pages` + 下一页游标），立即调度/唤醒本源正文消费池处理当前已提交的待办详情与原文，再继续下一页索引（或同源异步生产者与消费者通过唤醒事件协作，受队列高水位背压控制）。
+  - **额外收益**：人民日报翻完 1 页立刻消费本页详情，从源头大幅消除位置型详情链接跨时间漂移！
+- **光明日报 `gmw.py` 修复**：
+  1. `max_scan_pages` 达到单次扫描上限但尚未越过起始日期时，返回专用进度状态（如 `scan_continue`，不再借用 `retry_wait`），持久化下一 `raw_page` 继续下一轮扫描，与站点的 `isBlock` / `token=wait` 冷却响应严格区分；
+  2. 页内与跨页检查日期倒序趋势：若发现单页存在乱序日期，不因遇到首条偏早记录就误丢同页后续区间内有效文章。
+
+---
+
+## 3. O2 规格：单报内部有界并发与人民日报会话/身份加固
+
+### 3.1 单报内部有界并发（极简稳健设计）
+
+- **统一并发参数，杜绝配置打架**：
+  - 公开原文下载直接复用全局共享的单个 `AsyncDownloader` 实例及其既有 `fetch.global_concurrency`（默认 28）、`fetch.per_host_concurrency`（默认 3）与 `per_host_min_interval_seconds`（默认 0.5）；单源内部以 `per_host_concurrency` 作为有界并发 worker 上限，不叠加重复冲突的新并发参数；
+  - 数据库直存详情新增独立配置 `scheduler.detail_workers_per_source`（人民日报默认 `1`，可调）；
+  - CPU 正文解析与 gzip 归档读写通过 `asyncio.to_thread()` 执行，**解析线程严禁直接操作共享 SQLite 连接**；
+  - 保留单进程 `SingleInstanceLock` 与 WAL 模式；数据库写入仅在主事件循环通过短事务完成，**严禁跨 `await` 网络请求持有事务**。
+- **原子领取与小样本预算**：
+  - 每个 worker 通过原子 `UPDATE ... WHERE status IN ('pending', 'retry_wait') ...` 领取单条任务（绝不一次性把全库待办全标 `running` 或全部 `gather`）；
+  - `--max-pages` / `--max-articles` 预算在领取前统一原子扣减预留，防止并发超采；
+  - `Ctrl+C`（Windows `SIGINT`）优雅停机：停止领取新任务，等待有限在途任务提交后关闭 HTTP client 与本次新建标签页。
+
+### 3.2 人民日报登录态复用与归档修复（`people_daily.py`）
+
+1. **连接与会话生命周期复用**：
+   - 在 `PeopleDailyAdapter` 生命周期内复用同一个 `httpx.AsyncClient` 连接池，退出时 `aclose()`；
+   - 传入 `--cdp-url` 时，**仅在首次需要或遇到认证失效重检时**同步一次 CDP Cookie（严禁每篇新闻开关一次 Playwright）；同步时严格保留 Cookie 原有 `domain`、`path`、`secure`，绝不扩大作用域到其他站点；
+   - 仅 `people_daily` 默认使用 `--cdp-url`（修复 `runner.py` 误传给 `gmw_gmrb` 的问题）；
+   - 提供真实权限复核逻辑（测试目标页面是否真正摆脱认证墙，而非仅判断 CDP 端口通畅）；注意区分 `401`/`noaccess()`/登录表单/登录重定向 与普通正文中出现“登录”二字。
+2. **先验权再归档，清理孤儿隐患**：
+   - 调整 `_get()` 与 `resolve_detail()` 顺序：**确认非认证墙/非凭证响应后**再走临时文件 → 原子 rename 归档；
+   - 网络请求已成功返回真实 HTML、但解析质量不达标或身份校验未通过时，保存归档快照并关联索引/错误原因（供离线 `reparse`），状态标 `needs_review` / `low_quality`，**绝不标 `succeeded`、绝不导出为 `accepted`**。
+
+### 3.3 人民日报强身份一致性校验（防位置链接错稿）
+
+针对人民日报位置型详情链接（`/rmrb/pd.html?qs=...&pageNo=...&position=...`）和跨命中证据选择：
+
+1. **优先选用当前方案/最新有效命中的 `observed_detail_url`**（修正 `Repository.scope` 中简单按字典序 `min(observed_detail_url)` 挑选导致选到过期位置链接的问题）。
+2. **多维身份核验规则**：
+   - **标题比较**：仅用于比对的规范化（HTML 实体、检索高亮标签去除、NFKC、空白与零宽字符清理，保留原始标题不改原文）；允许已验证的引题/副题组合或栏目括注变体，但**严禁仅凭宽松相似度（如 0.35）放行不同稿件**；
+   - **日期核验**：索引日期与详情日期同时存在时规范化后必须一致，**冲突直接拒收**；
+   - **版次核验**：统一规范化版号比较，已知版次冲突**直接拒收**；
+   - **稳定 ID 与报刊归属核验**：存在稳定稿件 ID 时必须一致；必须确认为《人民日报》本报（排除海外版、人民网网站新闻）。
+3. **保护已有正确正文**：
+   - 若某索引/目标已有 `accepted` 正文，后续任何失败解析、异常页面或身份冲突结果**严禁覆盖既有有效正文**；
+   - 发现身份不匹配时归档诊断并标记 `needs_review` 继续处理其他稿件（不写复杂的二次自动重搜状态机，也不跨站抓取公开电子报）。
+
+---
+
+## 4. O3 规格：监控、导出微调与确定性回归验收
+
+### 4.1 监控与结束语义优化（`monitor.py` / `cli.py` / `export.py`）
+
+- `status` / `audit` 补充每来源的：`pending / running / succeeded / retry_wait / waiting_auth / needs_review / unavailable / failed` 计数、最近到期重试时间、近期有效正文吞吐（篇/分），并清晰区分**本次选中来源的执行结果**与**整个采集计划的状态**；
+- 保持既有 26 列 `articles.parquet` 与审计 CSV（`window_audit.csv`、`media_coverage.csv`、`crawl_failures.csv`、`domain_metrics.csv`）及 `manifest.json` 兼容；`articles.parquet` 仅包含 `accepted` 且通过身份校验的有效稿件。
+
+### 4.2 离线确定性测试清单（全部用 mock + 可控时钟 + 故障注入）
+
+保留既有 529 项测试回归覆盖（若旧断言显式依赖“单篇报错即整源终止”或“串行执行”，调整断言并在报告中说明），新增核心测试覆盖：
+
+| 类别 | 必须覆盖的确定性测试用例 |
+|---|---|
+| **并发与限速** | ① 单报 10 条模拟延迟 URL 实测最大在途数 > 1 且 `<= per_host_concurrency`；② 双报并发遵守全局/单域上限与请求间隔；③ 同 URL 多词命中只下载 1 次、原子领取无冲突；④ `--max-pages` / `--max-articles` 并发不超预算；⑤ `asyncio.to_thread` 解析不阻塞下载且不跨线程碰 SQLite |
+| **解耦与隔离** | ⑥ 索引第 2 页失败/认证墙时，第 1 页已入库正文正常消费；⑦ 第 2 篇超时/503/418 时其余 8 篇正常完成，失败篇进 `retry_wait` 到期自动成功；⑧ 404/410 标 `unavailable` 不重试；⑨ 429 严格遵循 `Retry-After`；⑩ 达到重试上限标 `failed` 不死循环；⑪ 只剩未到期 `retry_wait` 时不忙轮询、返回可恢复状态；⑫ `waiting_auth` 仅阻塞受影响任务，不再触发 `collect()` 顶部整源早退 |
+| **人民日报专项** | ⑬ 多次请求仅同步 1 次 CDP Cookie 并复用 `httpx.AsyncClient`；⑭ 认证墙响应不落盘 `data/html/` 孤儿文件；⑮ `--cdp-url` 不误传给 `gmw_gmrb`；⑯ 标题高亮/括注合法归一通过；⑰ 位置漂移导致标题/日期/版次/稳定 ID 冲突时拒收标 `needs_review` 且保留快照；⑱ 失败解析绝不覆盖已有 `accepted` 正文；⑲ 认证恢复后从原断点续跑、旧页旧稿不重下 |
+| **光明日报与恢复** | ⑳ `gmw` 连续扫描过新页达 `max_scan_pages` 正常续接而非失败退出，且页内乱序不误丢有效文章；㉑ 并发多任务在途时触发 `Ctrl+C` 与提交前故障注入，重启后 0 重复入库、0 漏采；㉒ 旧版 SQLite 增量迁移后 `integrity_check` / `foreign_key_check` 通过且旧数据完整 |
+
+---
+
+## 5. 分阶段里程碑门禁（Antigravity 调度基准）
+
+| 里程碑 | 交付范围 | 退出门禁（全绿才可进下一阶段） |
+|---|---|---|
+| **O1** | 修复 B01–B05（整源早退、异常隔离、`418` 分类、页级解耦、延迟重试、光明日报扫描续接与乱序保护、必要增量 migration） | 既有回归 + O1 新增单测全部通过：`pytest -q --tb=short` 全绿 |
+| **O2** | 修复 B06–B09（单报有界并发 worker、原子领取与预算预留、`--cdp-url` 隔离、`people_daily` 连接/会话复用与归档时机修复、强身份校验与失败快照留存） | 既有回归 + O2 并发与人民日报专项单测全部通过：`pytest -q --tb=short` 全绿 |
+| **O3** | 修复 B10（监控/结束语义/导出兼容）+ 并发中断与旧库迁移集成测试 + 更新 `README.md` 与 `docs/collection-stability-acceptance.md` | 全量 `pytest -q --tb=short` 全绿，交付用户可复制的真机验证与正式运行命令 |
+
+---
+
+## 6. 交付后的用户手动运行与真机验证指引（由用户本人执行）
+
+开发交付后，`README.md` 须提供经参数校验的 PowerShell 命令，供用户按如下流程自行验证并启动正式采集（**不重建既有计划，不清空已采数据**）：
+
+~~~powershell
+$py = ".\.venv\Scripts\python.exe"
+$plan = "rider-four-newspapers-2020-2026"
+
+# 1. 升级初始化（幂等增量迁移，保留已有数据与归档；建议先停止旧采集进程并备份 db）
+& $py -m newscollector init
+
+# 2. 若需人民日报登录态（第 20 页后历史记录），先启动独立 Chrome 并自行完成登录
+& $py -m newscollector browser-launch --url https://data.people.com.cn/rmrb/
+
+# 3. 恢复原计划继续运行（--cdp-url 仅作用于人民日报，不干扰光明日报）
+& $py -m newscollector resume --plan $plan --cdp-url http://127.0.0.1:9222
+
+# 4. 仅恢复人民日报待认证任务（完成登录后执行）
+& $py -m newscollector retry --plan $plan --stage index --source people_daily --reason waiting_auth
+& $py -m newscollector retry --plan $plan --stage detail --source people_daily --reason waiting_auth
+& $py -m newscollector resume --plan $plan --source people_daily --cdp-url http://127.0.0.1:9222
+
+# 5. 只读查看进度与覆盖审计
+& $py -m newscollector status --plan $plan
+& $py -m newscollector audit --plan $plan --json
+
+# 6. 离线重解析（停采后执行，不发网络请求）与正式导出
+& $py -m newscollector reparse --plan $plan --source people_daily
+& $py -m newscollector export --plan $plan --carrier newspaper --out data/exports/four-newspapers
+~~~
+
+---
+
+## 7. 明确排除项（本轮严禁实现）
+
+1. **严禁 AI 代理在开发期间自行执行真实外网批量/历史爬取**（历史样本验证与正式采集由用户本人触发）。
+2. **严禁新增 `paper.people.com.cn` 公开电子报跨站检索补采模块**。
+3. **严禁为人民日报位置链接漂移实现自动二次重搜重定位状态机**（通过页级即时消费避免漂移，冲突直接存快照标 `needs_review`）。
+4. **严禁新增跨进程持久化域名冷却表或跨运行回查上页指纹的版本化游标体系**（复用进程内 `AsyncDownloader` 冷却、任务级 `next_retry_at` 与既有 `pagination_guard`）。
+5. **严禁引入多进程并发写 SQLite、分布式租约/心跳、Web 监控界面、300 篇性能压测框架或研究分析模型**。

@@ -5,12 +5,22 @@ import re
 import threading
 import zlib
 from collections.abc import Iterable
+from contextvars import ContextVar
 from pathlib import Path
 from uuid import uuid4
 
 from .fetch.encoding import Decoded, decode_archived
+from .index.importer import has_credentials
 
 _publish_lock = threading.Lock()
+# asyncio.to_thread copies the collection context, including for adapter-owned archives.
+archive_abort_check = ContextVar("archive_abort_check", default=None)
+
+
+def _check_abort():
+    check = archive_abort_check.get()
+    if check and check():
+        raise RuntimeError("Archive aborted after storage failure")
 
 
 def decompress_http_body(raw: bytes, content_encoding: str | None) -> bytes:
@@ -58,7 +68,15 @@ class HtmlArchive:
         self.temp.mkdir(parents=True, exist_ok=True)
 
     def write_bytes(self, data: bytes, content_encoding: str = "identity") -> Path:
+        _check_abort()
         coding = content_encoding.strip().lower() or "identity"
+        try:
+            body = decompress_http_body(data, coding)
+        except ValueError:
+            # Preserve malformed transport evidence when HTTP decoding fails.
+            body = data
+        if has_credentials(body.decode("utf-8", errors="replace")):
+            raise ValueError("Sensitive URL in response")
         digest = hashlib.sha256(data).hexdigest()
         if not re.fullmatch(r"[a-z0-9_-]{1,32}", coding):
             coding = "unknown-" + hashlib.sha256(coding.encode()).hexdigest()[:16]
@@ -77,6 +95,7 @@ class HtmlArchive:
                 os.fsync(file.fileno())
             # Two concurrent download tasks may have archived the same response.
             with _publish_lock:
+                _check_abort()
                 if not target.exists():
                     os.replace(tmp, target)
         finally:

@@ -7,6 +7,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .db.repository import Repository, now
+from .index.importer import safe_diagnostic
 
 INTEGER_FIELDS = {"article_id", "window_id", "page_no", "index_pk", "position", "detail_attempts"}
 LIST_FIELDS = {"paragraphs", "matched_keywords"}
@@ -21,6 +22,8 @@ def _parquet(path, cursor, fields):
         while batch := cursor.fetchmany(1000):
             rows = [dict(row) for row in batch]
             for row in rows:
+                if "detail_error" in row:
+                    row["detail_error"] = safe_diagnostic(row["detail_error"])
                 for key in LIST_FIELDS.intersection(row):
                     row[key] = json.loads(row[key])
             writer.write_table(pa.Table.from_pylist(rows, schema=schema))
@@ -47,7 +50,8 @@ def export_plan(repo: Repository, name: str, out: Path, carrier=None) -> dict:
                 writer.writerow(fields)
                 counts[key] = 0
                 for row in cursor:
-                    writer.writerow(row)
+                    writer.writerow(safe_diagnostic(value) if field in ("error_msg", "last_error") else value
+                                    for field, value in zip(fields, row, strict=True))
                     counts[key] += 1
     manifest = dict(plan=name, config_hash=plan["config_hash"], created_at=now(),
                     version=version("rider-news-collector"), search=json.loads(plan["config_json"])["search"],
@@ -100,7 +104,8 @@ def _dictionary(out, schemas):
         plan="Plan name", config_hash="SHA-256 of stored configuration", created_at="Export time UTC",
         version="Collector version", search="Original plan search settings", counts="Rows written by file stem",
         window_status="Window counts by state", quality_counts="All linked parser results by verdict",
-        carrier_filter="Applies only to articles", source_summary="Unfiltered source metrics and task states",
+        carrier_filter="Applies only to articles",
+        source_summary="Unfiltered source counts, earliest retry in UTC and verified targets updated in the last minute",
     )
     lines = ["# Export data dictionary", "",
              "Only articles are filtered. CSV files use UTF-8 with BOM. Coverage repeats source totals "

@@ -154,7 +154,7 @@ async def test_empty_and_drift(tmp_path):
 
 
 @pytest.mark.parametrize("code,body", [
-    (200, "<script>noaccess();</script>"),
+    (200, "<script>noaccess();</script>"), (200, "<div>您尚未登录，请先登录</div>"),
     (200, '<script>window.location.replace("/member/login")</script>'),
     (200, '<script>location.assign(appPath + "/member/login")</script>'),
     (403, sample("detail_noaccess")),
@@ -170,6 +170,7 @@ async def test_auth(tmp_path, code, body):
     with pytest.raises(AuthRequiredError) as exc:
         await adapter.resolve_detail(RECORD)
     assert exc.value.status == "waiting_auth"
+    assert not list(tmp_path.rglob("*.gz"))
 
 
 @pytest.mark.parametrize("code,raw,error", [
@@ -180,7 +181,7 @@ async def test_auth(tmp_path, code, body):
     (200, b"\xffinvalid", UnicodeDecodeError),
     (503, b"\xffunavailable", httpx.HTTPStatusError),
 ])
-async def test_archive_before_errors(tmp_path, code, raw, error):
+async def test_archive_only_non_auth_errors(tmp_path, code, raw, error):
     adapter = offline(tmp_path, lambda req: httpx.Response(code, content=raw))
     if error is AuthRequiredError:
         assert (await adapter.probe(WORD, WINDOW)).status == "waiting_auth"
@@ -190,6 +191,11 @@ async def test_archive_before_errors(tmp_path, code, raw, error):
     assert not list(tmp_path.rglob("*.gz"))
     with pytest.raises(error):
         await adapter.fetch_page(WORD, WINDOW)
+    if error is AuthRequiredError:
+        with pytest.raises(error):
+            await adapter.resolve_detail(RECORD)
+        assert not list(tmp_path.rglob("*.gz"))
+        return
     path, = tmp_path.rglob("*.gz")
     assert adapter.archive.read_bytes(path) == raw
     detail_adapter = offline(tmp_path / "detail", lambda req: httpx.Response(code, content=raw))
@@ -277,19 +283,62 @@ async def test_cookie_sync(tmp_path, monkeypatch):
     browser = MagicMock()
     context = browser.contexts[0]
     context.cookies = AsyncMock(return_value=[dict(name="sid", value="synthetic",
-                                                   domain="data.people.com.cn", path="/")])
+                                                   domain=".people.com.cn", path="/rmrb", secure=True)])
     manager = MagicMock()
     connect = AsyncMock(return_value=browser)
     manager.__aenter__.return_value.chromium.connect_over_cdp = connect
     monkeypatch.setattr(people_daily, "async_playwright", lambda: manager)
 
+    responses = [200, 200, 401, 200, 401, 401]
+
     def serve(request):
         assert request.headers["cookie"] == "sid=synthetic"
-        return httpx.Response(200, content=sample("search_empty"))
+        return httpx.Response(responses.pop(0), content=sample("search_empty"))
 
     adapter = offline(tmp_path, serve, cdp_url="http://localhost:9222")
-    assert (await adapter.probe(WORD, WINDOW)).empty_confirmed
-    connect.assert_awaited_once_with("http://localhost:9222")
+    async with adapter:
+        assert (await adapter.probe(WORD, WINDOW)).empty_confirmed
+        client = adapter.client
+        cookie, = client.cookies.jar
+        assert (cookie.domain, cookie.path, cookie.secure) == (".people.com.cn", "/rmrb", True)
+        assert (await adapter.probe(WORD, WINDOW)).empty_confirmed
+        assert client is adapter.client
+        connect.assert_awaited_once_with("http://localhost:9222")
+        assert (await adapter.probe(WORD, WINDOW)).empty_confirmed
+        assert connect.await_count == 2
+        assert (await adapter.probe(WORD, WINDOW)).status == "waiting_auth"
+        assert not responses and connect.await_count == 3
+    assert client.is_closed
+    connect.assert_awaited_with("http://localhost:9222")
     browser.close.assert_not_called()
     context.close.assert_not_called()
     context.new_page.assert_not_called()
+
+
+@pytest.mark.parametrize("change,reason", [
+    (dict(title_raw="路上的外卖司机（人文茶座）"), "title"),
+    (dict(date_raw="2026-12-12"), "date"),
+    (dict(edition_raw="第08版"), "edition"),
+    (dict(provider_id="rmrb:20261213/7/wrong"), "id"),
+])
+async def test_position_drift(tmp_path, change, reason):
+    raw = b'<link rel="canonical" href="/rmrb/20261213/7/story_page">' + sample("detail_2026")
+    async with offline(tmp_path, lambda _: httpx.Response(200, content=raw)) as adapter:
+        paper = replace(RECORD, title_raw="路上的外卖骑手", date_raw="2026年12月13日", edition_raw="7版")
+        parsed = (await adapter.resolve_detail(replace(paper, **change))).parse_result
+        assert parsed.quality_status == "needs_review"
+        assert reason + "_mismatch" in parsed.quality_warnings
+
+
+@pytest.mark.parametrize("title", [
+    "【人文茶座】路上的外卖骑手", "路上的<em>外卖</em>骑手（人文茶座）",
+    "冬日走访 路上的外卖骑手 街巷里的故事", "路上的&nbsp;<b>外卖</b>骑手",
+    "路上的\u200b<font color='red'>外卖</font>骑手",
+])
+async def test_title_variants(tmp_path, title):
+    raw = sample("detail_2026").decode().replace("路口", "登录平台后，路口")
+    async with offline(tmp_path, lambda _: httpx.Response(200, text=raw)) as adapter:
+        record = replace(RECORD, title_raw=title, date_raw="2026/12/13", edition_raw="第07版")
+        parsed = (await adapter.resolve_detail(record)).parse_result
+        assert parsed.quality_status == "accepted" and parsed.title == "路上的外卖骑手（人文茶座）"
+        assert "登录" in parsed.body_text and "ＡＢＣ" in parsed.body_text

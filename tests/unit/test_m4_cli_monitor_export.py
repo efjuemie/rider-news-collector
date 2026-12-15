@@ -229,6 +229,7 @@ async def test_attempt_survives_resolution_but_stays_in_own_plan(repo, local):
         async def resolve_detail(self, record):
             httpx.Response(503, request=httpx.Request("GET", record.detail_url)).raise_for_status()
 
+    local = replace(local, retry=replace(local.retry, max_idle_wait_seconds=0, jitter_ratio=0))
     pid = index(repo, local, "failure", [PAPER])
     await collect(repo, local, pid, Failing())
     assert repo.retry(pid, [PEOPLE], "detail", "transient") == 1

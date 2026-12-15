@@ -50,7 +50,8 @@ async def test_cursor_roundtrip(repo, cfg):
     assert first.records[0].summary_raw == "检索片段：外卖骑手……"
     repo.commit_index_page(1, first)
     state = json.loads(repo.list_pending_windows(pid, SOURCE)[0]["pagination_state_json"])
-    assert state == {"page_no": 2, "raw_page": 2, "raw_total": 4, "page_count": 2}
+    assert state == {"page_no": 2, "raw_page": 2, "raw_total": 4, "page_count": 2,
+                     "raw_page_size": 2}
     fetcher = AsyncMock(side_effect=pages)
     last = await GmwAdapter(fetcher).fetch_page(WORD, window, state)
     fetcher.assert_awaited_once_with(WORD, 2)
@@ -122,16 +123,49 @@ async def test_skip_and_bound():
     adapter = GmwAdapter(pages)
     adapter.max_scan_pages = 1
     partial = await adapter.fetch_page(WORD, window)
-    assert not partial.empty_confirmed and not partial.is_last and partial.status == "retry_wait"
+    assert not partial.empty_confirmed and not partial.is_last and partial.status == "scan_continue"
     assert partial.next_page_state["raw_page"] == 2
     assert await adapter.fetch_page(WORD, window, partial.next_page_state) == page
 
 
-async def test_early_stop():
+async def test_unordered_within_page():
+    window = replace(WINDOW, start_date=date(2025, 1, 1), end_exclusive=date(2026, 1, 1))
+    calls = []
+
+    async def fetch(word, n):
+        calls.append(n)
+        days = {1: ["2024-12-31", "2025-01-10"], 4: ["2025-01-02", "2024-12-01"]}
+        items = [dict(title="synthetic", pubtime=day, url=f"https://a.test/{n}/{i}")
+                 for i, day in enumerate(days.get(n, ["2024-12-15", "2024-12-15"]))]
+        return dict(page=dict(totalCount=8, pageCount=4, numPerPage=2, currentPage=n), result=dict(list=items))
+
+    adapter = GmwAdapter(fetch)
+    first = await adapter.fetch_page(WORD, window)
+    assert [r.date_raw for r in first.records] == ["2025-01-10"]
+    last = await adapter.fetch_page(WORD, window, first.next_page_state)
+    assert calls == [1, 2, 3, 4] and last.is_last
+    assert [r.date_raw for r in last.records] == ["2025-01-02"]
+
+
+async def test_page_size_drift_with_same_total_and_count():
+    async def fetch(word, n):
+        size, ids = (3, [1, 2, 3]) if n == 1 else (4, [5, 6])
+        items = [dict(title="synthetic", pubtime="2025-01-01", url=f"https://a.test/{i}") for i in ids]
+        return dict(page=dict(totalCount=6, pageCount=2, numPerPage=size, currentPage=n), result=dict(list=items))
+
+    adapter = GmwAdapter(fetch)
+    first = await adapter.fetch_page(WORD, WINDOW)
+    with pytest.raises(PaginationDrift) as error:
+        await adapter.fetch_page(WORD, WINDOW, first.next_page_state)
+    assert not hasattr(error.value, "pagination_state")
+    assert first.next_page_state["raw_page_size"] == 3
+
+
+async def test_first_matching_page_is_not_last():
     fetcher = AsyncMock(side_effect=pages)
     page = await GmwAdapter(fetcher).fetch_page(WORD, replace(WINDOW, start_date=date(2026, 12, 13)))
     fetcher.assert_awaited_once_with(WORD, 1)
-    assert page.is_last and not page.empty_confirmed and page.reported_hits is None
+    assert not page.is_last and not page.empty_confirmed and page.reported_hits is None
     assert [r.provider_id for r in page.records] == ["gmrb:202612/13/content_32789"]
 
 
@@ -282,6 +316,8 @@ async def test_browser(monkeypatch, tmp_path):
     async with GmwAdapter(archive=HtmlArchive(tmp_path)) as adapter:
         first = await adapter.fetch_page(WORD, WINDOW)
         assert (await adapter.fetch_page(WORD, WINDOW, first.next_page_state)).is_last
+    assert {HtmlArchive(tmp_path).read_bytes(path) for path in tmp_path.rglob("*.gz")} == {
+        search("p1").encode(), search("p2").encode()}
     assert pw.chromium.launch.await_args_list == [call(channel="chrome", headless=True), call(headless=True)]
     page.goto.assert_awaited_once()
     assert page.evaluate.await_args.args[1] == [WORD, 2]

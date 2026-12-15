@@ -21,6 +21,16 @@ fetch:
   max_attempts: 2
   defer_browser_render: true
 
+scheduler:
+  detail_workers_per_source: 1
+
+retry:
+  auto_enabled: true
+  backoff_seconds: [15, 60, 180]
+  jitter_ratio: 0.2
+  max_auto_retries: 3
+  max_idle_wait_seconds: 120
+
 parse:
   worker_threads: 4
   default_engine: "trafilatura"

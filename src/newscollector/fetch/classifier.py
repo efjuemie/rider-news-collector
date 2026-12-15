@@ -6,13 +6,16 @@ from lxml import etree, html
 from ..parse.evidence import COMMENT_XPATH
 
 RESTRICTED = ("mp.weixin.qq.com", "toutiao.com", "toutiao.cn", "baijiahao.baidu.com")
-WALL = re.compile(r"请输入验证码|安全验证|访问过于频繁|完成验证|请先登录|登录后[才可]*阅读|"
+RETRY_HINT = r"(?:请稍后(?:再试|重试|再访问)[。！!.\s]*)?"
+RATE_PROMPT = re.compile(r"(?:429\s*[-:：]?\s*)?(?:(?:您的?)?(?:访问|请求)过于频繁|"
+                         r"(?:系统|服务器|网站)繁忙|too many requests)[，,。！!.\s]*" + RETRY_HINT, re.I)
+WALL = re.compile(r"请输入验证码|安全验证|完成验证|请先登录|登录后[才可]*阅读|"
                   r"登录后查看|付费阅读|付费后|订阅后|会员专享|扫码登录|captcha|paywall", re.I)
 FULL_TEXT_GATE = re.compile(r"开通会员阅读全文|付费阅读全文|购买后查看全文|请登录后查看全文|本文为付费内容|继续阅读请登录")
 
 
 def classify_page(url: str, final_url: str, status_code: int | None, text: str) -> str:
-    if status_code is None or status_code >= 500:
+    if status_code is None or status_code in (408, 418):
         return "transient_error"
     if status_code == 429:
         return "rate_limited"
@@ -20,8 +23,12 @@ def classify_page(url: str, final_url: str, status_code: int | None, text: str) 
         return "redirect"
     if status_code in (404, 410):
         return "not_found"
+    if status_code == 401:
+        return "waiting_auth"
+    if status_code >= 500:
+        return "transient_error"
     src, dst = urlsplit(url), urlsplit(final_url)
-    if status_code in (401, 402, 403, 451) or any(
+    if status_code in (402, 403, 451) or any(
         (part.hostname or "").endswith("." + domain) or part.hostname == domain
         for part in (src, dst) for domain in RESTRICTED
     ):
@@ -37,6 +44,8 @@ def classify_page(url: str, final_url: str, status_code: int | None, text: str) 
     except (etree.ParserError, ValueError):
         return "js_shell"
     scripted = root.xpath("//script|//*[@id='app' or @id='root' or @id='__next']")
+    noaccess = any(re.fullmatch(r"\s*(?:window\.)?noaccess\s*\(\s*\)\s*;?\s*", script, re.I)
+                   for script in root.xpath("//script/text() | //@onload"))
     for node in root.xpath("//script|//style|//noscript|//footer|" + COMMENT_XPATH):
         node.drop_tree()
     for node in root.xpath("//p|//div|//a|//button|//span"):
@@ -47,13 +56,19 @@ def classify_page(url: str, final_url: str, status_code: int | None, text: str) 
     # Some papers close an empty body before the actual article.
     content = "".join(root.xpath("//text()[not(ancestor::head)]")).strip()
     prompt = re.sub(r"(?:请先)?登录后(?:查看|发表)评论", "", content).strip()
+    if len(prompt) <= 120 and not root.xpath("//article[normalize-space()]"):
+        if noaccess or re.fullmatch(r"noaccess\s*\(\s*\);?", prompt, re.I):
+            return "waiting_auth"
+        title = root.xpath("normalize-space(//title)")
+        if RATE_PROMPT.fullmatch(prompt) or (RATE_PROMPT.fullmatch(title) and re.fullmatch(RETRY_HINT, prompt)):
+            return "rate_limited"
     wall = root.xpath("//*[@id='captcha' or contains(concat(@id,' ',@class),'paywall')]")
     login = root.xpath("""//input[@type='password']|//*[contains(concat(@id,' ',@class),'login-box')]|
         //form[contains(@action,'login') or contains(.,'登录') or contains(.,'付费')]""")
     prose = "".join(root.xpath("""//text()[not(ancestor::head or ancestor::form or ancestor::header
         or ancestor::aside or ancestor::nav)]"""))
     short_prompt = len(prompt) <= 80 and WALL.search(prompt) and re.match(
-        r"^(?:请|需先|您需|本文需|登录|扫码|订阅|付费|会员|安全验证|访问过于频繁|完成验证|captcha|paywall)", prompt, re.I)
+        r"^(?:请|需先|您需|本文需|登录|扫码|订阅|付费|会员|安全验证|完成验证|captcha|paywall)", prompt, re.I)
     if wall or (len(re.sub(r"\s+", "", prose)) < 120 and (login or FULL_TEXT_GATE.search(prompt) or short_prompt)):
         return "blocked_or_paywall"
     if status_code >= 400 or re.search(r"页面不存在|文章已删除|^404$|404\s*(?:not found|错误|页面)", visible[:120], re.I):

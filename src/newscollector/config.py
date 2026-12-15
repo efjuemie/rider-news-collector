@@ -43,6 +43,36 @@ class Fetch:
 
 
 @dataclass(frozen=True)
+class Scheduler:
+    detail_workers_per_source: int | dict[str, int] = 1
+
+    def __post_init__(self):
+        workers = self.detail_workers_per_source
+        for n in workers.values() if isinstance(workers, dict) else [workers]:
+            if type(n) is not int or n < 1:
+                raise ValueError("detail_workers_per_source must specify positive integers")
+
+    def workers(self, source):
+        workers = self.detail_workers_per_source
+        return workers.get(source, 1) if isinstance(workers, dict) else workers
+
+
+@dataclass(frozen=True)
+class Retry:
+    auto_enabled: bool = True
+    backoff_seconds: list[float] = field(default_factory=lambda: [15, 60, 180])
+    jitter_ratio: float = 0.2
+    max_auto_retries: int = 3
+    max_idle_wait_seconds: float = 120
+
+    def __post_init__(self):
+        if not self.backoff_seconds or min(self.backoff_seconds) < 0 or not 0 <= self.jitter_ratio <= 1:
+            raise ValueError("Invalid retry backoff")
+        if self.max_auto_retries < 0 or self.max_idle_wait_seconds < 0:
+            raise ValueError("Invalid retry limits")
+
+
+@dataclass(frozen=True)
 class Parse:
     worker_threads: int
     default_engine: str
@@ -75,6 +105,8 @@ class Config:
     sources: dict | list[str] = field(default_factory=dict)
     newspapers: dict = field(default_factory=dict)
     plan_name: str | None = None
+    scheduler: Scheduler = field(default_factory=Scheduler)
+    retry: Retry = field(default_factory=Retry)
 
     def enabled_sources(self) -> list[str]:
         if isinstance(self.sources, list):
@@ -95,6 +127,8 @@ def load_config(path: Path = Path("config/default.yaml")) -> Config:
         defaults = yaml.safe_load(path.with_name("default.yaml").read_text("utf-8"))
         for key in sections:
             raw.setdefault(key, defaults[key])
+        raw["scheduler"] = {**defaults.get("scheduler", {}), **raw.get("scheduler", {})}
+        raw["retry"] = {**defaults.get("retry", {}), **raw.get("retry", {})}
     for name in ("keywords", "media_templates", "ringdata_selectors"):
         raw[name] = yaml.safe_load(path.with_name(name + ".yaml").read_text(encoding="utf-8"))
     for name in ("sources", "newspapers"):
@@ -115,5 +149,6 @@ def load_config(path: Path = Path("config/default.yaml")) -> Config:
     canonical = json.dumps(raw, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
     return Config(search, Index(**raw["index"]), Fetch(**raw["fetch"]), Parse(**raw["parse"]),
                   paths, raw["keywords"], raw["media_templates"]["templates"],
-                  **raw["ringdata_selectors"], config_json=canonical,
+                  **raw["ringdata_selectors"], config_json=canonical, retry=Retry(**raw.get("retry", {})),
+                  scheduler=Scheduler(**raw.get("scheduler", {})),
                   plan_name=raw.get("plan_name"), sources=raw.get("sources", {}), newspapers=raw.get("newspapers", {}))

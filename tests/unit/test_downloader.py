@@ -2,6 +2,7 @@ import asyncio
 import ssl
 from collections import Counter, defaultdict
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from time import monotonic
 
 import httpx
@@ -9,11 +10,46 @@ import pytest
 import respx
 
 from newscollector.archive import HtmlArchive
-from newscollector.fetch.downloader import AsyncDownloader, canonicalize_url
+from newscollector.fetch.downloader import AsyncDownloader, DownloadAborted, canonicalize_url
 from newscollector.index.base import IndexPageResult, IndexRecordInput
 from newscollector.index.planner import monthly_windows
 
 URL = "https://a.test/abc"
+
+
+async def test_abort_during_host_wait(cfg, tmp_path, monkeypatch):
+    fatal = asyncio.Event()
+
+    async def stop_during_wait(delay):
+        fatal.set()
+
+    def serve(request):
+        pytest.fail("request after fatal storage error")
+
+    monkeypatch.setattr(asyncio, "sleep", stop_during_wait)
+    fetch = replace(cfg.fetch, global_concurrency=1)
+    async with AsyncDownloader(fetch, HtmlArchive(tmp_path), httpx.MockTransport(serve),
+                               abort_check=fatal.is_set) as client:
+        with pytest.raises(DownloadAborted):
+            await client.download(URL)
+        assert not client.slots.locked()
+
+
+@pytest.mark.parametrize("code", [408, 418, 429, 503])
+async def test_retry_after_skips_short_retry(cfg, tmp_path, code):
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    calls = []
+
+    def serve(request):
+        calls.append(request.url)
+        return httpx.Response(code, headers={"Retry-After": "Thu, 01 Jan 2026 00:10:00 GMT"})
+
+    async with AsyncDownloader(cfg.fetch, HtmlArchive(tmp_path), httpx.MockTransport(serve),
+                               clock=lambda: start) as client:
+        result = await client.download(URL, defer=True)
+        assert result.fetch_status == "retry_wait" and result.attempts == len(calls) == 1
+        assert result.next_retry_at == "2026-01-01T00:10:00.000000+00:00"
+        assert client.cooling_until(URL + "/other") == start + timedelta(seconds=600)
 
 
 def test_canonical():
@@ -94,7 +130,7 @@ async def test_attempts(cfg, tmp_path, error):
     config = replace(cfg.fetch, per_host_min_interval_seconds=0, max_attempts=3)
     async with AsyncDownloader(config, HtmlArchive(tmp_path)) as dl:
         result = await dl.download(URL)
-    assert result.fetch_status == "failed"
+    assert result.fetch_status == ("failed" if isinstance(error, ssl.SSLError) else "retry_wait")
     assert result.page_class == "transient_error"
     assert route.call_count == (2 if isinstance(error, ssl.SSLError) else 3)
 

@@ -47,6 +47,17 @@ def recover_storage(cfg):
         return cleaned, archive.find_orphan_files(paths)
 
 
+async def _probe(adapter, keyword, window):
+    if hasattr(adapter, "__aenter__"):
+        async with adapter as active:
+            return await active.probe(keyword, window)
+    try:
+        return await adapter.probe(keyword, window)
+    finally:
+        if hasattr(adapter, "aclose"):
+            await adapter.aclose()
+
+
 @app.command()
 def probe(source: str = typer.Option(...), keyword: str = typer.Option(...),
           start: str = typer.Option(...), end: str = typer.Option(...),
@@ -64,7 +75,7 @@ def probe(source: str = typer.Option(...), keyword: str = typer.Option(...),
     report = {"source_id": source}
     try:
         adapter = get_adapter(source, config=cfg)
-        result = asyncio.run(adapter.probe(keyword, window))
+        result = asyncio.run(_probe(adapter, keyword, window))
         if result.status == "succeeded" and result.plan_action is None:
             result = result.with_plan(window, adapter.capabilities())
         report.update(asdict(result))
@@ -409,6 +420,8 @@ def collect(ctx: typer.Context, plan: str = typer.Option(...),
         pid = _plan_row(repo, plan)["plan_id"]
         result = _run(run_plan(repo, cfg, pid, sources=source, resume=ctx.info_name == "resume",
                                cdp_url=cdp_url, max_pages=max_pages, max_articles=max_articles))
+        if result.get("resume_command") and config != DEFAULT:
+            result["resume_command"] += " --config '" + str(config).replace("'", "''") + "'"
         typer.echo(json.dumps(result, ensure_ascii=False))
 
 

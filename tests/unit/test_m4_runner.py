@@ -24,7 +24,8 @@ URL = "https://epaper.gmw.cn/gmrb/sample"
 
 @pytest.fixture
 def local(cfg, tmp_path):
-    return replace(cfg, paths=replace(cfg.paths, db_path=tmp_path / "db.sqlite", html_dir=tmp_path / "html"),
+    return replace(cfg, retry=replace(cfg.retry, max_idle_wait_seconds=0, jitter_ratio=0),
+                   paths=replace(cfg.paths, db_path=tmp_path / "db.sqlite", html_dir=tmp_path / "html"),
                    fetch=replace(cfg.fetch, per_host_min_interval_seconds=0))
 
 
@@ -95,7 +96,7 @@ async def test_retry_cursor_then_budget(repo, local):
     assert result["status"] == "pending"
     assert repo.db.execute("SELECT carrier FROM articles").fetchone()[0] == "website"
     result = await runner.run_plan(repo, local, pid, resume=True, **offline(page, 503))
-    assert result["status"] == "failed"
+    assert result["status"] == "retry_wait"
     assert tuple(repo.db.execute("SELECT execution_id,status_code FROM attempts WHERE stage='fetch'").fetchone()) == (
         result["execution_id"], 503)
     assert repo.retry(pid, [SOURCE], "fetch", "transient") == 1
@@ -130,7 +131,7 @@ def test_cli_dispatch_only(monkeypatch, local, repo, command):
 
 
 
-@pytest.mark.parametrize("failure,state", [("http", "retry_wait"), ("parse", "failed")])
+@pytest.mark.parametrize("failure,state", [("http", "retry_wait"), ("parse", "needs_review")])
 async def test_people_detail_failure_and_retry(repo, local, failure, state):
     from pathlib import Path
     from newscollector.index.newspapers import get_adapter
@@ -154,11 +155,12 @@ async def test_people_detail_failure_and_retry(repo, local, failure, state):
             row = repo.db.execute("SELECT * FROM index_records").fetchone()
             assert row["detail_status"] == state and row["detail_attempts"] == 1 and row["detail_error"]
             assert repo.db.execute("SELECT count(*) FROM attempts WHERE stage='detail'").fetchone()[0] == 1
-            assert repo.retry(pid, ["people_daily"], "detail", "transient") == 1
+            reason = "needs_review" if failure == "parse" else "transient"
+            assert repo.retry(pid, ["people_daily"], "detail", reason) == 1
     assert result["status"] == "succeeded", result
     assert tuple(repo.db.execute("SELECT detail_status,original_url FROM index_records").fetchone()) == (
         "succeeded", None)
     assert "ＡＢＣ" in repo.db.execute("SELECT content_raw FROM articles").fetchone()[0]
-    path = repo.db.execute("SELECT raw_path FROM snapshots").fetchone()[0]
+    path = repo.db.execute("SELECT raw_path FROM snapshots WHERE parse_status='succeeded'").fetchone()[0]
     assert HtmlArchive(local.paths.html_dir).read_bytes(path) == raw
 

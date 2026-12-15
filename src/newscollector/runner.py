@@ -1,37 +1,54 @@
 import asyncio
+import errno
 import json
 import random
 import signal
-from contextlib import AsyncExitStack
+import socket
+import sqlite3
+from contextlib import AsyncExitStack, contextmanager
 from dataclasses import fields, replace
-from datetime import date
+from datetime import date, timedelta
 from threading import current_thread, main_thread
 from urllib.parse import urlsplit
 
 import httpx
 
-from .archive import HtmlArchive
+from .archive import HtmlArchive, archive_abort_check
 from .db.repository import now
-from .fetch.downloader import AsyncDownloader
+from .db.schema import as_utc, utc_stamp
+from .fetch.downloader import AsyncDownloader, Snapshot, utc_now
 from .index.base import IndexRecordInput, PaginationDrift
-from .index.importer import valid_url
+from .index.importer import safe_diagnostic, valid_url
 from .index.newspapers import get_adapter
+from .index.newspapers.gmw import GmwAdapter
+from .index.newspapers.people_daily import PeopleDailyAdapter
 from .index.planner import Window, decide_window_plan
 from .index.ringdata_cdp import AuthRequiredError
-from .monitor import plan_status_summary
+from .monitor import collection_status, source_metrics
+from .parse.base import ParseResult
 from .parse.pipeline import parse_html
 
 
-def _parse(repo, cfg, adapter, row, snapshot_id, decoded, url):
+def _parse(cfg, adapter, row, decoded, url):
     source = row["source_id"]
+    identity_url = row["observed_detail_url"] or row["detail_url"] or url
     if adapter is None:
         parsed = parse_html(decoded.text, url, row["title_raw"], cfg.templates)
+    elif isinstance(adapter, PeopleDailyAdapter) and urlsplit(identity_url).path == "/rmrb/pd.html":
+        record = IndexRecordInput(row["provider_id"], row["title_raw"], detail_url=identity_url,
+                                  publisher_raw=row["publisher_raw"], date_raw=row["date_raw"],
+                                  edition_raw=row["edition_raw"], carrier=row["carrier"])
+        parsed = adapter.parse_article_html(decoded.text, url, record=record, index_url=row["detail_url"])
     else:
         parsed = adapter.parse_article_html(decoded.text, url, row["title_raw"])
     if parsed is None:
         raise ValueError("Missing parse result")
+    if "legacy_conflicts" in row.keys():
+        parsed.quality_status = "needs_review"
+        parsed.quality_warnings.extend(w for w in row["legacy_conflicts"] if w not in parsed.quality_warnings)
     parsed.quality_warnings.extend(decoded.warnings)
-    if {"encoding_ambiguous", "high_mojibake", "high_replacement_rate"}.intersection(decoded.warnings):
+    encoding_errors = {"encoding_ambiguous", "high_mojibake", "high_replacement_rate"}
+    if not parsed.body_text.strip() or encoding_errors.intersection(decoded.warnings):
         parsed.quality_status = "needs_review"
     carrier = row["verified"] or row["carrier"]
     if carrier != "website":
@@ -45,7 +62,7 @@ def _parse(repo, cfg, adapter, row, snapshot_id, decoded, url):
                 carrier = "website" if "工人网" in parsed.source_raw or "中工网" in parsed.source_raw else "unknown"
         else:
             carrier = parsed.carrier or carrier
-    repo.commit_parse_result(snapshot_id, parsed, source_id=source, carrier=carrier)
+    return parsed, carrier
 
 
 def reparse(repo, cfg, plan_id=None, source=None):
@@ -58,190 +75,418 @@ def reparse(repo, cfg, plan_id=None, source=None):
             if source and sid != source:
                 continue
             for row in repo.snapshots_for_parse(pid, sid):
-                key = (row["snapshot_id"], row["source_id"])
+                key = (row["snapshot_id"], row["index_pk"])
                 if key in seen:
                     continue
                 provenance = row["source_id"]
                 if provenance not in adapters:
                     adapters[provenance] = get_adapter(provenance, config=cfg)
                 adapter = adapters[provenance]
-                decoded = archive.read_decoded(row["raw_path"], row["encoding"])
-                _parse(repo, cfg, adapter, row, row["snapshot_id"], decoded, row["final_url"])
+                try:
+                    decoded = archive.read_decoded(row["raw_path"], row["encoding"])
+                    parsed, carrier = _parse(cfg, adapter, repo.snapshot_identity(row), decoded, row["final_url"])
+                except (sqlite3.Error, MemoryError):
+                    raise
+                except Exception as exc:
+                    if _storage_error(exc):
+                        raise
+                    with repo.transaction() as execute:
+                        execute("UPDATE snapshots SET parse_status='needs_review' WHERE snapshot_id=?",
+                                (row["snapshot_id"],))
+                        repo.record_attempt("parse", row["snapshot_id"], None, "ParseError", type(exc).__name__)
+                    seen.add(key)
+                    continue
+                repo.commit_parse_result(row["snapshot_id"], parsed, source_id=provenance, carrier=carrier,
+                                         index_pk=row["index_pk"])
                 seen.add(key)
     return len(seen)
 
 
-def _failure(repo, execution, stage, key, exc, state=None, cursor=None):
-    code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
-    if isinstance(exc, AuthRequiredError):
-        state = "waiting_auth"
-    elif isinstance(exc, PaginationDrift):
-        state = "needs_review"
-    elif isinstance(exc, (httpx.RequestError, TimeoutError)) or code == 429 or (code and code >= 500):
-        state = "retry_wait"
-    state = state or "failed"
-    message = str(exc)[:500] or type(exc).__name__
-    repo.record_attempt(stage, key, execution, type(exc).__name__, message, code)
-    if stage == "index":
-        repo.db.execute("""UPDATE windows SET status=?,error_msg=?,updated_at=?,
-            pagination_state_json=coalesce(?,pagination_state_json) WHERE window_id=?""",
-                        (state, message, now(), json.dumps(cursor, ensure_ascii=False) if cursor else None, key))
-    elif stage == "detail":
-        repo.db.execute("""UPDATE index_records SET detail_status=?,detail_attempts=detail_attempts+1,
-            detail_error=? WHERE index_pk=?""", (state, message, key))
-    elif stage == "fetch":
-        repo.db.execute("""UPDATE url_targets SET fetch_status=?,attempts=attempts+1,last_error=?,
-            updated_at=? WHERE target_id=?""", (state, message, now(), key))
-    else:
-        repo.db.execute("UPDATE snapshots SET parse_status=? WHERE snapshot_id=?", (state, key))
-    return state
+def _storage_error(exc):
+    if isinstance(exc, sqlite3.DatabaseError):
+        if isinstance(exc, (sqlite3.IntegrityError, sqlite3.ProgrammingError)):
+            return False
+        code = getattr(exc, "sqlite_errorcode", None)
+        if code is not None:
+            return (code & 0xff) in (sqlite3.SQLITE_IOERR, sqlite3.SQLITE_FULL, sqlite3.SQLITE_CORRUPT,
+                                     sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY)
+        return any(msg in str(exc).lower() for msg in (
+            "disk i/o", "disk is full", "database is full", "corrupt", "malformed",
+            "not a database", "cantopen", "unable to open database file", "readonly", "read-only"))
+    return isinstance(exc, OSError) and (
+        exc.errno in (errno.ENOSPC, errno.EIO) or getattr(exc, "winerror", None) == 112)
 
 
-async def _index(repo, pid, source, adapter, execution, stop, limit, stats, delay):
-    drift = 0
-    search = json.loads(repo.db.execute("SELECT config_json FROM plans WHERE plan_id=?", (pid,)).fetchone()[0])["search"]
-    while not stop.is_set() and (limit is None or stats["pages"] < limit):
-        rows = repo.list_pending_windows(pid, source)
-        if not rows:
-            break
-        if stats["pages"] and delay:
-            await asyncio.sleep(random.uniform(*delay))
-            if stop.is_set():
-                break
-        row = rows[0]
-        key, number = row["window_id"], row["next_page_no"]
-        window = Window(row["keyword"], date.fromisoformat(row["start_date"]),
-                        date.fromisoformat(row["end_exclusive"]), row["sort_order"], source)
-        repo.db.execute("UPDATE windows SET status='running',updated_at=? WHERE window_id=?", (now(), key))
-        try:
-            state = json.loads(row["pagination_state_json"]) if row["pagination_state_json"] else None
-            if state is None and number > 1:
-                state = {"page_no": number}
-            stats["pages"] += 1
-            with repo.pagination_guard(key):
-                page = await adapter.fetch_page(window.keyword, window, state)
-                status = getattr(page, "status", "succeeded")
-                if status != "succeeded":
-                    return _failure(repo, execution, "index", key, ValueError(status), status,
-                                    getattr(page, "next_page_state", None))
-                if page.page_no != number:
-                    raise PaginationDrift("Unexpected page number")
-            if number == 1 and state is None:
-                caps = adapter.capabilities()
-                if not caps.page_size and page.page_size:
-                    caps = replace(caps, page_size=page.page_size)
-                hits = page.reported_hits
-                if hits is None and source == "cyol_zgqnb":
-                    hits = getattr(page, "raw_total", None)
-                decision = decide_window_plan(window, hits, caps, min(search["split_threshold"],
-                                                                      search["reported_display_cap"]))
-                if decision == "partial_capacity":
-                    repo.db.execute("""UPDATE windows SET status='partial_capacity',reported_hits=?,
-                        updated_at=? WHERE window_id=?""", (hits, now(), key))
-                    continue
-                if len(decision) == 2:
-                    repo.split_window(key, hits)
-                    continue
-            # These M3 adapters expose public paper URLs as detail links.
-            if source in ("workercn_grrb", "gmw_gmrb"):
-                page = replace(page, records=[replace(r, original_url=r.original_url or r.detail_url)
-                                              for r in page.records])
-            repo.commit_index_page(key, page)
-            drift = 0
-        except PaginationDrift as exc:
-            _failure(repo, execution, "index", key, exc)
-            drift += 1
-            if drift >= 2:
-                return "needs_review"
-        except Exception as exc:
-            return _failure(repo, execution, "index", key, exc)
-        finally:
-            repo.db.execute("UPDATE windows SET status='pending' WHERE window_id=? AND status='running'", (key,))
+class _Retries:
+    def __init__(self, repo, execution, config, downloader, blocks, fatal, mark_storage_error):
+        self.repo = repo
+        self.execution = execution
+        self.config = config
+        self.downloader = downloader
+        self.clock = downloader.clock
+        self.fatal = fatal
+        self.mark_storage_error = mark_storage_error
+        self.auto = config.auto_enabled
+        self.auth_endpoints = {(stage, urlsplit(url)[:3] if url else None) for stage, url in blocks}
 
+    def ready(self, pid, source, stage):
+        return self.repo.ready_tasks(pid, source, stage, self.auto, self.clock())
 
-async def _articles(repo, pid, source, adapter, execution, stop, limit, stats, delay, cfg, archive, downloader):
-    details = repo.db.execute(repo.scope + """
-        SELECT * FROM details WHERE source_id=?2 AND scoped_status='pending' ORDER BY index_pk LIMIT ?3""",
-                              (pid, source, -1 if limit is None else limit)).fetchall()
-    for n, row in enumerate(details):
-        if stop.is_set():
+    def delay(self, count):
+        steps = self.config.backoff_seconds
+        jitter = self.config.jitter_ratio
+        return steps[min(count, len(steps) - 1)] * (1 + random.uniform(-jitter, jitter))
+
+    def schedule(self, count, deadline=None):
+        # Count scheduled retries separately from HTTP attempts. The initial request is free.
+        if count >= self.config.max_auto_retries:
+            return "failed", count, None
+        if deadline is None:
+            deadline = utc_stamp(self.clock() + timedelta(seconds=self.delay(count)))
+        return "retry_wait", count + 1, deadline
+
+    def failure(self, stage, key, exc, count=0, state=None, cursor=None, url=None, header="", detail_failure=None):
+        if _storage_error(exc):
+            raise exc
+        if self.fatal():
             return
-        if n and delay:
-            await asyncio.sleep(random.uniform(*delay))
-            if stop.is_set():
-                return
+        cursor = getattr(exc, "pagination_state", cursor)
+        response = exc.response if isinstance(exc, httpx.HTTPStatusError) else None
+        code = response.status_code if response is not None else None
+        if response is not None:
+            header = response.headers.get("Retry-After", "")
+        deadline = None
+        if isinstance(exc, AuthRequiredError) or code == 401:
+            state = "waiting_auth"
+        elif stage == "parse" or isinstance(exc, PaginationDrift):
+            state = "needs_review"
+        elif code in (404, 410):
+            state = "unavailable"
+        elif code == 429 or state == "retry_wait" or (header and code and (code in (408, 418) or code >= 500)):
+            fallback = self.delay(count) if code == 429 or state == "retry_wait" else None
+            state = "retry_wait"
+            endpoint = str(exc.request.url) if response is not None else url
+            if endpoint:
+                deadline = self.downloader.cool(endpoint, header, fallback)
+        elif (isinstance(exc, (httpx.RequestError, ConnectionError, TimeoutError, socket.gaierror))
+              or code in (408, 418) or (code and code >= 500)):
+            state = "retry_wait"
+        state = state or ("needs_review" if stage in ("detail", "parse", "index") else "failed")
+        if state == "retry_wait":
+            state, count, deadline = self.schedule(count, deadline)
+        if state == "waiting_auth" and stage == "index":
+            self.auth_endpoints.add(("index", None))
+        elif state == "waiting_auth" and stage == "detail" and url:
+            self.auth_endpoints.add((stage, urlsplit(url)[:3]))
+        message = f"HTTP {code}" if code else str(exc)[:500] or type(exc).__name__
+        message = type(exc).__name__ if isinstance(exc, httpx.RequestError) else safe_diagnostic(message)
+        with self.repo.transaction() as execute:
+            self.repo.record_attempt(stage, key, self.execution, type(exc).__name__, message, code)
+            if stage == "index":
+                execute("""UPDATE windows SET status=?,error_msg=?,updated_at=?,retry_count=?,next_retry_at=?,
+                    pagination_state_json=coalesce(?,pagination_state_json) WHERE window_id=? AND status='running'""",
+                        (state, message, now(), count, deadline, json.dumps(cursor, ensure_ascii=False) if cursor else None, key))
+            elif stage == "detail":
+                if detail_failure:
+                    pid, snapshot = detail_failure
+                    self.repo.record_detail_failure(key, pid, url, snapshot, state, message,
+                                                    self.execution, deadline, count)
+                execute("""UPDATE index_records SET detail_status=?,detail_attempts=detail_attempts+1,
+                    detail_error=?,detail_retry_count=?,next_retry_at=? WHERE index_pk=? AND detail_status='running'""",
+                        (state, message, count, deadline, key))
+            elif stage == "fetch":
+                execute("""UPDATE url_targets SET fetch_status=?,attempts=attempts+1,last_error=?,
+                    updated_at=?,retry_count=?,next_retry_at=?,last_status_code=? WHERE target_id=? AND fetch_status='running'""",
+                        (state, message, now(), count, deadline, code, key))
+            else:
+                execute("UPDATE snapshots SET parse_status=? WHERE snapshot_id=?", (state, key))
+
+
+async def _wait(stop, sleep, seconds):
+    if stop.is_set():
+        return
+    if seconds <= 0:
+        await asyncio.sleep(0)
+        return
+    timer = asyncio.create_task(sleep(seconds))
+    stopped = asyncio.create_task(stop.wait())
+    try:
+        await asyncio.wait((timer, stopped), return_when=asyncio.FIRST_COMPLETED)
+        if timer.done():
+            timer.result()
+    finally:
+        timer.cancel()
+        stopped.cancel()
+        await asyncio.gather(timer, stopped, return_exceptions=True)
+
+
+async def _index(repo, pid, source, adapter, stop, stats, delay, retries, search_url):
+    rows = retries.ready(pid, source, "index")
+    if not rows:
+        return False
+    row = rows[0]
+    key, number = row["window_id"], row["next_page_no"]
+    if search_url and (deadline := retries.downloader.cooling_until(search_url)):
+        repo.db.execute("UPDATE windows SET status='retry_wait',next_retry_at=? WHERE window_id=?",
+                        (utc_stamp(deadline), key))
+        return True
+    if stats["pages"] and delay:
+        await _wait(stop, asyncio.sleep, random.uniform(*delay))
+        if stop.is_set():
+            return False
+    window = Window(row["keyword"], date.fromisoformat(row["start_date"]),
+                    date.fromisoformat(row["end_exclusive"]), row["sort_order"], source)
+    stats["pages"] += 1
+    if not repo.db.execute("""UPDATE windows SET status='running',updated_at=?
+            WHERE window_id=? AND status=?""", (now(), key, row["status"])).rowcount:
+        stats["pages"] -= 1
+        return False
+    try:
+        state = json.loads(row["pagination_state_json"]) if row["pagination_state_json"] else None
+        if state is None and number > 1:
+            state = {"page_no": number}
+        if source == "gmw_gmrb" and state is not None and row["page_size"] is not None:
+            state.setdefault("raw_page_size", row["page_size"])
+        options = {"stop_event": stop, "abort_check": retries.fatal} if isinstance(adapter, GmwAdapter) else {}
+        page = await adapter.fetch_page(window.keyword, window, state, **options)
+        if retries.fatal():
+            return False
+        status = getattr(page, "status", "succeeded")
+        if page.page_no != number:
+            raise PaginationDrift("Unexpected page number")
+        if status == "scan_continue":
+            cursor = page.next_page_state
+            if not cursor or (not stop.is_set() and cursor["raw_page"] <= (state or {}).get("raw_page", 1)):
+                raise PaginationDrift("Non-advancing scan")
+            repo.db.execute("""UPDATE windows SET status='pending',pagination_state_json=?,updated_at=?,
+                error_msg=NULL,next_retry_at=NULL,retry_count=0 WHERE window_id=?""",
+                            (json.dumps(cursor), now(), key))
+            return True
+        if status != "succeeded":
+            retries.failure("index", key, ValueError(status), row["retry_count"], status,
+                            getattr(page, "next_page_state", None), getattr(page, "response_url", None) or search_url,
+                            (getattr(page, "headers", None) or {}).get("Retry-After", ""))
+            return True
+        if number == 1 and state is None:
+            search = json.loads(repo.db.execute("SELECT config_json FROM plans WHERE plan_id=?", (pid,)).fetchone()[0])["search"]
+            caps = adapter.capabilities()
+            if not caps.page_size and page.page_size:
+                caps = replace(caps, page_size=page.page_size)
+            hits = page.reported_hits
+            if hits is None and source == "cyol_zgqnb":
+                hits = getattr(page, "raw_total", None)
+            decision = decide_window_plan(window, hits, caps, min(search["split_threshold"],
+                                                                  search["reported_display_cap"]))
+            if decision == "partial_capacity":
+                repo.db.execute("""UPDATE windows SET status='partial_capacity',reported_hits=?,
+                    updated_at=? WHERE window_id=?""", (hits, now(), key))
+                return True
+            if len(decision) == 2:
+                repo.split_window(key, hits)
+                return True
+        if source in ("workercn_grrb", "gmw_gmrb"):
+            page = replace(page, records=[replace(r, original_url=r.original_url or r.detail_url)
+                                          for r in page.records])
+        repo.commit_index_page(key, page)
+    except Exception as exc:
+        retries.failure("index", key, exc, row["retry_count"], url=search_url)
+    else:
+        repo.db.execute("UPDATE windows SET status='pending' WHERE window_id=? AND status='running'", (key,))
+    return True
+
+
+def _direct_snapshot(archive, result, fatal):
+    if fatal():
+        return None
+    if not valid_url(result.final_url):
+        raise ValueError("Invalid response URL")
+    path = archive.write_bytes(result.raw_bytes, result.content_encoding or "identity")
+    return Snapshot(path, archive.read_decoded(path), result.status_code, result.final_url,
+                    "http_error" if result.status_code >= 400 else "article", False)
+
+
+async def _articles(repo, pid, source, adapter, execution, stop, limit, stats, delay, cfg, archive, retries, *, verify_only=False):
+    downloader = retries.downloader
+    resolved = 0
+
+    async def pool(stage, rows, size, process):
+        # Reserve and claim synchronously on the event loop. Only the fixed workers are tasks.
+        candidates = enumerate(rows)
+
+        async def worker():
+            try:
+                while not stop.is_set() and (limit is None or stats["articles"] + resolved < limit):
+                    item = next(candidates, None)
+                    if item is None:
+                        return
+                    n, row = item
+                    stats["articles"] += 1
+                    claimed = repo.claim_article(stage, row, retries.auto, retries.clock(),
+                                                 retries.config.max_auto_retries)
+                    if claimed is None:
+                        stats["articles"] -= 1
+                        continue
+                    consumed = await process(row, claimed[0], n)
+                    if not consumed:
+                        stats["articles"] -= 1
+            except Exception as exc:
+                retries.mark_storage_error(exc, stats)
+                raise
+
+        results = await asyncio.gather(*(worker() for _ in range(min(size, len(rows)))), return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        return next(candidates, None) is not None
+
+    async def detail(row, count, n):
+        nonlocal resolved
         key = row["index_pk"]
         record = IndexRecordInput(**{f.name: row[f.name] for f in fields(IndexRecordInput) if f.name in row.keys()})
         record = replace(record, original_url=None, detail_url=row["scoped_url"])
-        repo.db.execute("UPDATE index_records SET detail_status='running' WHERE index_pk=?", (key,))
+        url = record.detail_url
+        attempted = False
         try:
-            if source == "people_daily" and record.carrier == "website":
-                url = record.detail_url
-                host = urlsplit(url).hostname if valid_url(url) else ""
-                if host.endswith(".people.com.cn") and host != "data.people.com.cn":
-                    repo.commit_resolved_url(pid, key, record, url)
+            if not valid_url(url):
+                raise ValueError("Invalid detail URL")
+            public = source == "people_daily" and record.carrier == "website"
+            if public:
+                host = urlsplit(url).hostname
+                if not host.endswith(".people.com.cn") or host == "data.people.com.cn":
+                    retries.failure("detail", key, ValueError("Unsupported non-paper database detail"),
+                                    state="unavailable")
+                    return False
+            else:
+                if n and delay:
+                    await _wait(stop, asyncio.sleep, random.uniform(*delay))
+                    if retries.fatal():
+                        return False
+                    if stop.is_set():
+                        repo.db.execute("UPDATE index_records SET detail_status=? WHERE index_pk=?",
+                                        (row["detail_status"], key))
+                        return False
+                if ("detail", urlsplit(url)[:3]) in retries.auth_endpoints:
+                    repo.db.execute("UPDATE index_records SET detail_status='waiting_auth',next_retry_at=NULL "
+                                    "WHERE index_pk=?", (key,))
+                    return False
+                if deadline := downloader.cooling_until(url):
+                    repo.db.execute("UPDATE index_records SET detail_status='retry_wait',next_retry_at=? WHERE index_pk=?",
+                                    (utc_stamp(deadline), key))
+                    return False
+                attempted = True
+                if isinstance(adapter, PeopleDailyAdapter):
+                    result = await adapter.resolve_detail(record, index_url=row["detail_url"])
                 else:
-                    _failure(repo, execution, "detail", key, ValueError("Unsupported non-paper database detail"),
-                             "unavailable")
-                continue
-            result = await adapter.resolve_detail(record)
-            if result.status_code == 429 or (result.status_code or 0) >= 500:
-                raise httpx.HTTPStatusError("Detail HTTP error", request=httpx.Request("GET", result.detail_url),
-                                            response=httpx.Response(result.status_code))
-            parsed = result.parse_result
-            if parsed is None and result.original_url:
-                repo.commit_resolved_url(pid, key, record, result.original_url)
-                continue
-            stats["articles"] += 1
-            if not parsed or parsed.quality_status != "accepted" or not parsed.body_text.strip():
-                raise ValueError("Detail parse failed")
-            repo.commit_direct_detail(key, result.raw_bytes, result.content_encoding, result.status_code,
-                                      result.final_url, result.detail_url, parsed, archive, source,
-                                      "website" if record.carrier == "website" else parsed.carrier or record.carrier,
-                                      plan_id=pid)
+                    result = await adapter.resolve_detail(record)
+                if retries.fatal():
+                    return True
+                if (result.status_code or 0) >= 400:
+                    raise httpx.HTTPStatusError("Detail HTTP error", request=httpx.Request("GET", url),
+                                                response=httpx.Response(result.status_code))
+                if result.parse_result is not None or not result.original_url:
+                    if result.raw_bytes is None or result.detail_url != record.detail_url:
+                        raise ValueError("Missing or inconsistent detail response")
+                    parsed = result.parse_result or ParseResult("detail", "1", quality_warnings=["missing_parse"])
+                    snapshot = await asyncio.to_thread(_direct_snapshot, archive, result, retries.fatal)
+                    if snapshot and isinstance(adapter, PeopleDailyAdapter) and parsed.quality_status == "accepted":
+                        prior = repo.prior_detail_identity(record, row, snapshot)
+                        if prior:
+                            parsed, _ = await asyncio.to_thread(_parse, cfg, adapter, prior, snapshot.decoded,
+                                                                prior["final_url"])
+                    if not retries.fatal():
+                        repo.commit_direct_detail(key, result.raw_bytes, result.content_encoding, result.status_code,
+                                                  result.final_url, url, parsed, archive, source,
+                                                  parsed.carrier or record.carrier, plan_id=pid, snapshot=snapshot,
+                                                  execution_id=execution)
+                    return True
+                url = result.original_url
+            repo.commit_resolved_url(pid, key, record, url)
+            resolved += 1
+            return False
         except Exception as exc:
-            return _failure(repo, execution, "detail", key, exc)
+            failure = None
+            if isinstance(exc, httpx.HTTPStatusError) and not retries.fatal():
+                evidence = exc.response.extensions.get("detail_result")
+                if evidence:
+                    snapshot = await asyncio.to_thread(_direct_snapshot, archive, evidence, retries.fatal)
+                    failure = (pid, snapshot)
+            retries.failure("detail", key, exc, count, url=record.detail_url, detail_failure=failure)
+            return attempted
 
-    # Include newly resolved links to previously archived RingData articles.
+    async def parse(row, snapshot, decoded=None, url=None):
+        try:
+            if decoded is None:
+                row = repo.snapshot_identity(row)
+                decoded = await asyncio.to_thread(archive.read_decoded, row["raw_path"], row["encoding"])
+                url = row["final_url"]
+            elif isinstance(adapter, PeopleDailyAdapter):
+                stored = repo.db.execute("SELECT * FROM snapshots WHERE snapshot_id=?", (snapshot,)).fetchone()
+                row = repo.snapshot_identity({**row, **stored})
+                url = row["final_url"]
+            if retries.fatal():
+                return
+            parsed, carrier = await asyncio.to_thread(_parse, cfg, adapter, dict(row), decoded, url)
+            if not retries.fatal():
+                repo.commit_parse_result(snapshot, parsed, source_id=row["source_id"], carrier=carrier,
+                                         index_pk=row["index_pk"])
+        except Exception as exc:
+            retries.failure("parse", snapshot, exc)
+            if not retries.fatal():
+                repo.db.execute("""UPDATE record_targets SET verified_snapshot_id=?,verify_status='needs_review',
+                    verify_warnings_json=? WHERE index_pk=? AND target_id=?""",
+                    (snapshot, json.dumps([type(exc).__name__]), row["index_pk"], row["target_id"]))
+
+    async def fetch(row, count, n):
+        key, url = row["target_id"], row["original_url"]
+        endpoint = ("fetch", urlsplit(url)[:3])
+        if endpoint in retries.auth_endpoints:
+            repo.db.execute("UPDATE url_targets SET fetch_status='waiting_auth',next_retry_at=NULL WHERE target_id=?",
+                            (key,))
+            return False
+        if deadline := downloader.cooling_until(url):
+            repo.db.execute("UPDATE url_targets SET fetch_status='retry_wait',next_retry_at=? WHERE target_id=?",
+                            (utc_stamp(deadline), key))
+            return False
+        try:
+            fetched = await downloader.download(url, fallback=retries.delay(count), defer=True)
+            if retries.fatal():
+                return True
+            if fetched.fetch_status == "waiting_auth":
+                retries.auth_endpoints.add(endpoint)
+            if fetched.fetch_status == "retry_wait" and fetched.attempts:
+                fetched.fetch_status, count, fetched.next_retry_at = retries.schedule(count, fetched.next_retry_at)
+            snapshot = repo.commit_fetch_result(key, fetched, execution, retry_count=count, record=row)
+        except Exception as exc:
+            retries.failure("fetch", key, exc, count)
+            return True
+        if fetched.fetch_status == "succeeded":
+            repo.db.execute("UPDATE snapshots SET parse_status='running' WHERE snapshot_id=? AND parse_status='pending'",
+                            (snapshot,))
+            await parse(row, snapshot, fetched.latest.decoded, fetched.latest.final_url)
+        return bool(fetched.requests_sent)
+
+    if not verify_only:
+        more = await pool("detail", retries.ready(pid, source, "detail"), cfg.scheduler.workers(source), detail)
+    if stop.is_set():
+        return
+    # Resolutions reserve capacity only until the deduplicated fetch queue is ready.
+    resolved = 0
     for row in repo.snapshots_for_parse(pid, source, pending=True).fetchall():
         if stop.is_set() or (limit is not None and stats["articles"] >= limit):
             return
-        stats["articles"] += 1
-        try:
-            decoded = archive.read_decoded(row["raw_path"], row["encoding"])
-            _parse(repo, cfg, adapter, row, row["snapshot_id"], decoded, row["final_url"])
-        except Exception as exc:
-            return _failure(repo, execution, "parse", row["snapshot_id"], exc)
-
-    targets = repo.db.execute(repo.scope + """
-        SELECT t.target_id,u.original_url,i.title_raw,i.source_id,i.carrier,i.publisher_raw,NULL AS verified
-        FROM targets t JOIN items i USING(index_pk) JOIN url_targets u USING(target_id)
-        WHERE t.source_id=?2 AND u.fetch_status='pending' ORDER BY t.target_id""", (pid, source)).fetchall()
-    for row in targets:
-        if stop.is_set() or (limit is not None and stats["articles"] >= limit):
-            return
-        key = row["target_id"]
-        if not repo.db.execute("""UPDATE url_targets SET fetch_status='running'
-                WHERE target_id=? AND fetch_status='pending'""", (key,)).rowcount:
-            continue
-        stats["articles"] += 1
-        try:
-            fetched = await downloader.download(row["original_url"])
-            snapshot = repo.commit_fetch_result(key, fetched, execution)
-        except Exception as exc:
-            return _failure(repo, execution, "fetch", key, exc)
-        if fetched.fetch_status in ("failed", "retry_wait", "waiting_auth"):
-            return fetched.fetch_status
-        if fetched.fetch_status == "succeeded":
-            try:
-                _parse(repo, cfg, adapter, row, snapshot, fetched.latest.decoded, fetched.latest.final_url)
-            except Exception as exc:
-                return _failure(repo, execution, "parse", snapshot, exc)
+        # Each source has one collector. Verification belongs to its link, not the shared download.
+        if not row["already_counted"]:
+            stats["articles"] += 1
+        await parse(row, row["snapshot_id"])
+    if verify_only or stop.is_set():
+        return
+    await pool("fetch", retries.ready(pid, source, "fetch"), cfg.fetch.per_host_concurrency, fetch)
+    return more and limit is not None and stats["articles"] < limit
 
 
 async def run_plan(repo, cfg, plan_id, *, sources=None, resume=False, stop_event=None,
                    max_pages=None, max_articles=None, cdp_url=None, adapter_factory=None,
-                   downloader_transport=None):
+                   downloader_transport=None, clock=utc_now, sleep=asyncio.sleep):
     """Run under the caller's SingleInstanceLock, including recovery and execution audit."""
     selected = repo.plan_sources(plan_id, sources)
     if not selected or "ringdata" in selected:
@@ -260,50 +505,143 @@ async def run_plan(repo, cfg, plan_id, *, sources=None, resume=False, stop_event
     previous = None
     status = reason = "failed"
 
+    storage_error = None
+
+    def mark_storage_error(exc, counts):
+        nonlocal storage_error
+        if storage_error is None and _storage_error(exc):
+            storage_error = exc
+            counts["storage_error"] = type(exc).__name__
+            stop.set()
+
+    @contextmanager
+    def guard_storage(counts):
+        # Runs before the adapter exits, even if cleanup later raises.
+        try:
+            yield
+        except Exception as exc:
+            mark_storage_error(exc, counts)
+            raise
+
+    # Keep adapters open until every source has had a chance to publish shared downloads.
+    collecting = set(selected)
+    published = asyncio.Event()
+
+    def finished(source):
+        collecting.discard(source)
+        if not collecting:
+            published.set()
+
     async def collect(source):
         counts = stats[source]
         try:
-            if repo.db.execute(repo.tasks + """
-                    SELECT 1 FROM tasks WHERE source_id=?2 AND status='waiting_auth' LIMIT 1""",
-                               (plan_id, source)).fetchone():
-                counts["paused"] = "waiting_auth"
+            if stop.is_set():
                 return
+            repo.enforce_retry_limit(plan_id, source, cfg.retry.max_auto_retries, cfg.retry.auto_enabled)
+            blocks = repo.auth_blocks(plan_id, source)
+            retries = _Retries(repo, execution, cfg.retry, downloader, blocks, lambda: storage_error, mark_storage_error)
+            search_url = cfg.newspapers.get(source, {}).get("search_url")
             async with AsyncExitStack() as stack:
-                options = {"cdp_url": cdp_url} if source in ("people_daily", "gmw_gmrb") else {}
+                options = {"cdp_url": cdp_url} if source == "people_daily" else {}
+                if source == "gmw_gmrb" and cfg.newspapers.get(source, {}).get("cdp_url"):
+                    options["cdp_url"] = cfg.newspapers[source]["cdp_url"]
                 adapter = (adapter_factory(source) if adapter_factory else
                            get_adapter(source, config=cfg, **options))
+                if isinstance(adapter, PeopleDailyAdapter):
+                    adapter.abort_check = retries.fatal
+                    adapter.defer_detail_archive = True
                 if hasattr(adapter, "__aenter__"):
                     adapter = await stack.enter_async_context(adapter)
                 elif hasattr(adapter, "aclose"):
                     stack.push_async_callback(adapter.aclose)
-                pause = await _index(repo, plan_id, source, adapter, execution, stop, max_pages, counts,
-                                     None if adapter_factory else cfg.index.page_delay_seconds)
-                if not pause and not stop.is_set():
-                    pause = await _articles(repo, plan_id, source, adapter, execution, stop, max_articles, counts,
-                                            None if adapter_factory else cfg.index.detail_delay_seconds,
-                                            cfg, archive, downloader)
-                if pause:
-                    counts["paused"] = pause
+                stack.enter_context(guard_storage(counts))
+                while not stop.is_set():
+                    articles_left = max_articles is None or counts["articles"] < max_articles
+                    if articles_left:
+                        more = await _articles(repo, plan_id, source, adapter, execution, stop, max_articles, counts,
+                                               None if adapter_factory else cfg.index.detail_delay_seconds,
+                                               cfg, archive, retries)
+                        if more:
+                            continue
+                    if stop.is_set():
+                        break
+                    pages_left = ("index", None) not in retries.auth_endpoints and (
+                        max_pages is None or counts["pages"] < max_pages)
+                    if pages_left and await _index(repo, plan_id, source, adapter, stop, counts,
+                                                   None if adapter_factory else cfg.index.page_delay_seconds,
+                                                   retries, search_url):
+                        continue
+                    if stop.is_set():
+                        break
+                    deadlines = repo.retry_deadlines(plan_id, source)
+                    if not deadlines:
+                        break
+                    current = as_utc(clock())
+                    articles_left = max_articles is None or counts["articles"] < max_articles
+                    due = [as_utc(stamp) if stamp else current for stage, stamp in deadlines
+                           if (pages_left if stage == "index" else articles_left)]
+                    if not due or not retries.auto:
+                        break
+                    delay = (min(due) - current).total_seconds()
+                    if delay > cfg.retry.max_idle_wait_seconds:
+                        break
+                    if delay <= 0:
+                        # A deadline can expire during the preceding batch.
+                        repo.enforce_retry_limit(plan_id, source, cfg.retry.max_auto_retries)
+                        if not any(retries.ready(plan_id, source, stage) for stage, _ in deadlines
+                                   if (pages_left if stage == "index" else articles_left)):
+                            break
+                        continue
+                    await _wait(stop, sleep, delay)
+                if len(selected) > 1:
+                    finished(source)
+                    await published.wait()
+                    await _articles(repo, plan_id, source, adapter, execution, stop, max_articles, counts,
+                                    None, cfg, archive, retries, verify_only=True)
         except Exception as exc:
-            counts.update(paused="failed", error=type(exc).__name__)
+            mark_storage_error(exc, counts)
+            counts.update(paused="failed", error=counts.get("storage_error", type(exc).__name__))
+        finally:
+            finished(source)
 
+    next_retry_at = None
+    resume_command = None
+    plan_status = "failed"
     try:
         if current_thread() is main_thread():
             previous = signal.signal(signal.SIGINT, lambda *_: stop.set())
-        async with AsyncDownloader(cfg.fetch, archive, downloader_transport) as downloader:
-            await asyncio.gather(*(collect(source) for source in selected), return_exceptions=False)
-        metrics = plan_status_summary(repo, plan_id)["sources"]
-        for source, summary in metrics.items():
-            if source in stats:
-                stats[source]["accepted_total"] = summary["accepted"]
+        async with AsyncDownloader(cfg.fetch, archive, downloader_transport, clock=clock,
+                                   abort_check=lambda: storage_error is not None) as downloader:
+            token = archive_abort_check.set(lambda: storage_error is not None)
+            try:
+                await asyncio.gather(*(collect(source) for source in selected))
+            finally:
+                archive_abort_check.reset(token)
+        if storage_error is not None:
+            status, reason = "failed", "storage_error"
+            return dict(execution_id=execution, status=status, selected_status=status, plan_status=plan_status,
+                        stop_reason=reason, sources=stats, orphan_archives=orphans, next_retry_at=None,
+                        resume_command=None)
+        metrics = source_metrics(repo, plan_id)
+        deadlines = []
+        for source in selected:
+            stats[source]["accepted_total"] = metrics[source]["accepted"]
+            if metrics[source]["retry_wait"]:
+                deadline = metrics[source]["next_retry_at"] or utc_stamp(clock())
+                stats[source]["next_retry_at"] = deadline
+                deadlines.append(deadline)
+        next_retry_at = min(deadlines, default=None)
+        plan_status = collection_status(metrics, metrics, stats)
         if stop.is_set():
             status, reason = "pending", "stopped"
+        elif next_retry_at:
+            status = reason = "retry_wait"
+            name = repo.db.execute("SELECT name FROM plans WHERE plan_id=?", (plan_id,)).fetchone()[0]
+            resume_command = "python -m newscollector resume --plan '" + name.replace("'", "''") + "'"
+            if sources:
+                resume_command += "".join(f" --source {source}" for source in selected)
         else:
-            status = next((key for key in ("waiting_auth", "needs_review", "failed", "blocked", "pending")
-                           if any(m[key] for m in metrics.values()) or
-                           any(v.get("paused") == key for v in stats.values())), "succeeded")
-            if status == "blocked":
-                status = "failed"
+            status = collection_status(metrics, selected, stats)
             reason = "completed" if status == "succeeded" else status
             if status == "pending" and max_articles is not None and any(
                 counts["articles"] >= max_articles and
@@ -312,9 +650,27 @@ async def run_plan(repo, cfg, plan_id, *, sources=None, resume=False, stop_event
                 for source, counts in stats.items()
             ):
                 reason = "budget_reached"
+    except Exception as exc:
+        if storage_error is None and not _storage_error(exc):
+            raise
+        storage_error = storage_error or exc
+        stop.set()
+        status, reason = "failed", "storage_error"
     finally:
         if previous is not None:
             signal.signal(signal.SIGINT, previous)
-        repo.finish_execution(execution, reason, dict(stats, orphan_archives=orphans), status)
-    return dict(execution_id=execution, status=status, stop_reason=reason, sources=stats, orphan_archives=orphans)
+        if storage_error is None:
+            try:
+                repo.finish_execution(execution, reason, dict(stats, orphan_archives=orphans,
+                                                              selected_status=status), plan_status)
+            except Exception as exc:
+                if not _storage_error(exc):
+                    raise
+                storage_error = exc
+                stop.set()
+                status, reason = "failed", "storage_error"
+    return dict(execution_id=execution, status=status, selected_status=status,
+                plan_status="failed" if storage_error else plan_status,
+                stop_reason=reason, sources=stats, orphan_archives=orphans,
+                next_retry_at=next_retry_at, resume_command=resume_command)
 

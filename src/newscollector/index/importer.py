@@ -3,7 +3,8 @@ import io
 import json
 import re
 from dataclasses import replace
-from urllib.parse import urlsplit
+from html import unescape
+from urllib.parse import unquote, urlsplit
 from pathlib import Path
 
 from .base import IndexPageResult, IndexRecordInput
@@ -51,12 +52,44 @@ def ensure_window(repo, plan, window):
          window.end_exclusive.isoformat(), window.sort_order, window.source_id)).fetchone()[0]
 
 
+AUTH_KEY = re.compile(
+    r"(?:(?:access|refresh|id|auth|csrf)?[_-]?token|ticket|(?:j|php)?session[_-]?id|"
+    r"auth(?:orization)?|cookie|password|secret|api[_-]?key)", re.I)
+AUTH_PARAM = re.compile(r"[?&#;]" + AUTH_KEY.pattern + r"\s*=", re.I)
+AUTH_DIAGNOSTIC = re.compile(r"\b" + AUTH_KEY.pattern + r"""["']?\s*[:=]""", re.I)
+
+
+def safe_diagnostic(value):
+    if value and (AUTH_DIAGNOSTIC.search(value) or has_credentials(value)):
+        return "Sensitive diagnostic omitted"
+    return value
+
+
+def has_credentials(value):
+    if not value:
+        return False
+    value = value.replace(r"\u0026", "&").replace(r"\u003f", "?").replace(r"\u003d", "=")
+    decoded = unquote(unescape(value))
+    if AUTH_PARAM.search(decoded):
+        return True
+    if "@" in value:
+        try:
+            parts = urlsplit(value)
+            if parts.username is not None or parts.password is not None:
+                return True
+        except ValueError:
+            pass
+        return bool(re.search(r"""//[^\s/?#<>"']*@""", decoded))
+    return False
+
+
 def valid_url(value):
-    if not isinstance(value, str) or re.search(r'[\s\\\x00-\x1f"<>]', value):
+    if not isinstance(value, str) or has_credentials(value) or re.search(r'[\s\\\x00-\x1f"<>]', value):
         return False
     try:
         parts = urlsplit(value)
         if (parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None
+                or parts.password is not None
                 or parts.port == 0 or parts.netloc.endswith(":")):
             return False
         host = parts.hostname.encode("idna").decode().rstrip(".")

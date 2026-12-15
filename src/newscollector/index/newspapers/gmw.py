@@ -35,6 +35,8 @@ class GmwProbe(ProbeResult):
 @dataclass(frozen=True)
 class GmwPage(PageResult):
     status: str = "succeeded"
+    response_url: str | None = None
+    headers: httpx.Headers | None = None
 
 
 def parse_jsonp(raw: str | dict) -> dict:
@@ -93,9 +95,14 @@ class GmwAdapter:
         stack, self.stack = self.stack, None
         await stack.aclose()
 
-    async def _save(self, raw, coding="identity", *, detail=False):
-        archive = self.archive or HtmlArchive(self.html_dir if detail else self.html_dir / "index")
-        await asyncio.to_thread(archive.write_bytes, raw, coding)
+    async def _save(self, raw, coding="identity", *, detail=False, abort_check=None):
+        def write():
+            archive = self.archive or HtmlArchive(self.html_dir if detail else self.html_dir / "index")
+            if abort_check and abort_check():
+                raise RuntimeError("GMW archive aborted after storage failure")
+            archive.write_bytes(raw, coding)
+
+        await asyncio.to_thread(write)
 
     async def _open(self):
         pw = await self.stack.enter_async_context(async_playwright())
@@ -114,7 +121,7 @@ class GmwAdapter:
         self.stack.push_async_callback(self.page.close)
         self.keyword = None
 
-    async def _browser_search(self, keyword, number, probe):
+    async def _browser_search(self, keyword, number, probe, *, abort_check=None):
         if self.page is None:
             await self._open()
         responses = asyncio.Queue()
@@ -138,41 +145,54 @@ class GmwAdapter:
                 params = dict(q=keyword, c=self.settings["category"], adv="true", cp=number,
                               limitTime="-", beginTime="", endTime="", tt="false", fm="false",
                               editor="", sourceName="", siteflag="")
-                await self.page.goto(self.settings["search_url"] + "?" + urlencode(params),
-                                     wait_until="domcontentloaded")
+                response = await self.page.goto(self.settings["search_url"] + "?" + urlencode(params),
+                                                wait_until="domcontentloaded")
+                if response is not None and not response.ok:
+                    httpx.Response(response.status, headers=response.headers,
+                                   request=httpx.Request("GET", response.url)).raise_for_status()
                 self.keyword = keyword
             while True:
                 token, response = await responses.get()
                 raw = await response.body()
-                if not probe:
-                    await self._save(raw)
+                if not probe and not token:
+                    await self._save(raw, abort_check=abort_check)
                 if not response.ok:
-                    raise ValueError("Search HTTP error")
+                    httpx.Response(response.status, headers=response.headers,
+                                   request=httpx.Request("GET", response.url)).raise_for_status()
                 data = parse_jsonp(raw.decode("utf-8-sig"))
                 if not token or _blocked(data):
-                    return data
+                    return data, response.url, response.headers
         finally:
             self.page.remove_listener("response", capture)
 
-    async def _search(self, keyword, number, *, probe=False, state=None):
+    async def _search(self, keyword, number, *, probe=False, state=None, abort_check=None):
+        url, headers = self.settings["search_url"], {}
         if self.page_fetcher:
             raw = await self.page_fetcher(keyword, number)
             if not probe and self.archive_fetcher:
-                await self._save((raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)).encode())
+                body = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
+                await self._save(body.encode(), abort_check=abort_check)
             data = parse_jsonp(raw)
         else:
             try:
                 async with asyncio.timeout(45):
-                    data = await self._browser_search(keyword, number, probe)
-            except (PlaywrightError, TimeoutError):
-                return None
+                    data, url, headers = await self._browser_search(keyword, number, probe, abort_check=abort_check)
+            except (PlaywrightError, TimeoutError) as exc:
+                if probe:
+                    return None
+                raise TimeoutError("GMW search unavailable") from exc
         if _blocked(data):
-            return None
+            if probe:
+                return None
+            return GmwPage(state.get("page_no", 1), [], next_page_state=dict(state, raw_page=number),
+                           status="retry_wait", response_url=url, headers=httpx.Headers(headers))
         try:
             page, result = data["page"], data["result"]
             items = result["list"]
             total, size = int(page["totalCount"]), int(page["numPerPage"])
             count = int(page["pageCount"])
+            if state and state.get("raw_page_size", size) != size:
+                raise PaginationDrift("Search page size drifted during pagination")
             for field in ("total", "count"):
                 value = result.get(field)
                 if isinstance(value, str):
@@ -230,37 +250,44 @@ class GmwAdapter:
         return GmwProbe(total, size, len(items), count <= 1, total == 0, "page",
                         raw_total=total, page_count=count).with_plan(window, self.capabilities())
 
-    async def fetch_page(self, keyword: str, window: Window, page_state=None) -> GmwPage:
+    async def fetch_page(self, keyword: str, window: Window, page_state=None, *, stop_event=None,
+                         abort_check=None) -> GmwPage:
         if not self.page_fetcher and self.stack is None:
             async with self:
-                return await self.fetch_page(keyword, window, page_state)
+                return await self.fetch_page(keyword, window, page_state, stop_event=stop_event,
+                                             abort_check=abort_check)
         state = page_state or {}
         number = state.get("page_no", 1)
         raw = state.get("raw_page", number)
         if number < 1 or raw < 1:
             raise ValueError("Invalid page number")
         for _ in range(self.max_scan_pages):
-            result = await self._search(keyword, raw, state=state)
-            if result is None:
-                return GmwPage(number, [], next_page_state=dict(state, raw_page=raw), status="retry_wait")
-            total, size, count, items = result
-            records = []
+            if stop_event is not None and stop_event.is_set():
+                return GmwPage(number, [], next_page_state=dict(state, raw_page=raw), status="scan_continue")
+            try:
+                result = await self._search(keyword, raw, state=state, abort_check=abort_check)
+                if isinstance(result, GmwPage):
+                    return result
+                total, size, count, items = result
+                records = []
+                for item in items:
+                    day = date.fromisoformat(item["pubtime"].partition(" ")[0])
+                    if window.start_date <= day < window.end_exclusive:
+                        records.append(self._record(item))
+            except PaginationDrift:
+                raise
+            except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                exc.pagination_state = dict(state, raw_page=raw)
+                raise
+            state = dict(page_no=number, raw_page=raw + 1, raw_total=total, page_count=count, raw_page_size=size)
             last = raw >= count
-            for item in items:
-                day = date.fromisoformat(item["pubtime"].partition(" ")[0])
-                if day < window.start_date:
-                    last = True
-                    break
-                if day < window.end_exclusive:
-                    records.append(self._record(item))
-            state = dict(page_no=number, raw_page=raw + 1, raw_total=total, page_count=count)
             if records or last:
                 state["page_no"] = number + 1
                 empty = not records
                 return GmwPage(number, records, last, 0 if empty and number == 1 else None,
                                size, empty, None if last else state)
             raw += 1
-        return GmwPage(number, [], next_page_state=state, status="retry_wait")
+        return GmwPage(number, [], next_page_state=state, status="scan_continue")
 
     def parse_article_html(self, html_text, url, index_title=None):
         return parse_html(html_text, url, index_title, self.templates)

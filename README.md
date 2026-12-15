@@ -13,74 +13,151 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe -m playwright install chromium
 .\.venv\Scripts\python.exe -m pytest tests/integration/test_m4_resume_and_isolation.py -q --tb=short
 .\.venv\Scripts\python.exe -m pytest -q --tb=short
-.\.venv\Scripts\python.exe -m newscollector init
 ```
 
 默认 SQLite 文件为 `data/db/collector.sqlite3`。四报检索响应单独归档到 `data/html/index`，正文快照仍保存在 `data/html` 下的两位散列目录。单个数据库只允许一个写入进程。采集中可在第二个 PowerShell 窗口执行 status 和 audit。
 
-## 用户真机核验
+## 并发、重试与进度
 
-以下操作由用户在有访问权限的环境中执行。probe 仅探测一个检索页，不启动批量采集。站点行为与限制见 [发现记录](docs/newspaper-discovery.md)。
+每页索引、命中、目标和游标在同一事务提交，随后本报消费已发现的任务。普通单篇失败会记录在案，认证墙只暂停受影响的端点。分页异常保留窗口供复核，存储故障停止新领取。光明日报扫描到单轮上限会保存原始页游标继续扫描。人民日报复用客户端和限定范围的 Cookie，拒绝登录墙归档，标题、日期、版次、稳定 ID 或报刊身份冲突的页面留作复核。
+
+默认值见 `config/default.yaml`。公开原文共用下载器，每报的下载 worker 上限沿用 `fetch.per_host_concurrency`。默认全局 28、每域 3、同域请求启动间隔至少 0.5 秒。每次领取一条，先预留预算；解析与归档在线程中处理，SQLite 写入由主事件循环完成。
+
+| 配置 | 默认值 | 用途 |
+|---|---|---|
+| `scheduler.detail_workers_per_source` | `1` | 数据库详情并发，可填正整数或按来源映射，缺省来源为 1 |
+| `fetch.max_attempts` | `2` | 单次下载的短尝试上限 |
+| `retry.auto_enabled` | `true` | 自动领取到期任务，关闭后需人工核查和重置 |
+| `retry.backoff_seconds` | `[15, 60, 180]` | 跨轮退避秒数，超过序列长度沿用末值，服务端 Retry-After 优先 |
+| `retry.jitter_ratio` | `0.2` | 本地退避时间上下浮动 20% |
+| `retry.max_auto_retries` | `3` | 调度层额外补采次数，认证暂停不消耗次数 |
+| `retry.max_idle_wait_seconds` | `120` | 最近到期时间超过此值时结束本轮并提示续跑 |
+
+run/resume 的 `status`、`selected_status` 和 `stop_reason` 描述本次所选来源，`plan_status` 汇总全计划。例如工人日报完成时可返回 succeeded，仍有人民日报待登录时计划显示 waiting_auth。status/audit 的 `status` 为计划状态，`selected_sources` 和 `selected_status` 对应最近结束的执行，旧记录可能缺少该字段值。各报按阶段累计任务数，running、pending、retry_wait、failed、unavailable 独立显示，blocked 汇总需浏览器和付费墙。任务成功数包含索引等阶段。
+
+`next_retry_at` 为最早的已知 UTC 到期时间，无时间显示 null。`accepted` 按来源和已核验目标去重，`articles_per_minute` 统计过去 60 秒更新的这些有效正文，包含成功重解析，空窗为 0.0。审计的 quality_counts 包含关联的解析历史。四报 `articles.parquet` 固定 26 列，按有效目标与索引的关联输出，多个索引关联同一目标时行数可能大于去重数。详见[稳定性验收报告](docs/collection-stability-acceptance.md)。
+
+## 升级与真机操作（仅由用户本人执行）
+
+以下命令在仓库根目录的 Windows PowerShell 执行。命令按用途分段，先核对小样本，再决定是否启动正式采集。使用默认路径，已有正式计划无需再次创建。若改过存储路径，备份时替换数据库路径，相关命令统一传同一个 `--config`。
+
+### 停采、备份与升级
+
+先按一次 Ctrl+C，等待旧进程退出。下面使用 SQLite 在线备份接口读取包含已提交 WAL 的一致快照，校验成功才执行初始化。备份只包含数据库，原始归档仍需保留在 `data/html`。首次安装没有数据库时直接执行 init。
 
 ```powershell
-.\.venv\Scripts\python.exe -m newscollector probe --source workercn_grrb --keyword 外卖骑手 --start 2026-11-01 --end 2026-11-07
-.\.venv\Scripts\python.exe -m newscollector probe --source people_daily --keyword 外卖骑手 --start 2026-11-01 --end 2026-11-07
-.\.venv\Scripts\python.exe -m newscollector probe --source cyol_zgqnb --keyword 外卖骑手 --start 2026-11-01 --end 2026-11-07
-.\.venv\Scripts\python.exe -m newscollector probe --source gmw_gmrb --keyword 外卖骑手 --start 2026-11-01 --end 2026-11-07
+$py = ".\.venv\Scripts\python.exe"
+$db = "data/db/collector.sqlite3"
+if (Test-Path -LiteralPath $db -PathType Leaf) {
+    $backup = "$db.$(Get-Date -Format yyyyMMdd-HHmmss-fff).bak"
+    & $py -c "import sqlite3,sys; from pathlib import Path; src=sqlite3.connect(Path(sys.argv[1]).resolve().as_uri()+'?mode=ro',uri=True); dst=sqlite3.connect(sys.argv[2]); src.backup(dst); ok=dst.execute('PRAGMA integrity_check').fetchall()==[('ok',)] and not dst.execute('PRAGMA foreign_key_check').fetchall(); dst.close(); src.close(); sys.exit(0 if ok else 1)" $db $backup
+    if ($LASTEXITCODE -ne 0) { throw "备份或校验失败，请停止升级" }
+    Write-Output $backup
+}
+& $py -m newscollector init
+if ($LASTEXITCODE -ne 0) { throw "初始化失败，请检查数据库和磁盘" }
 ```
 
-人民日报需要登录时，可用下列命令启动独立 Chrome，在该窗口手动登录并保持窗口打开。采集时提供 `--cdp-url http://127.0.0.1:9222`。probe 默认不读取 CDP 登录状态。光明日报不提供 CDP 地址时会启动独立浏览器。
+init 幂等补列、规范化重试时间、恢复中断任务并清理临时归档。它保留原计划、成功页、正文与已发布的 gzip，发现孤立归档只报告路径。
+
+### 人民日报独立登录
 
 ```powershell
-.\.venv\Scripts\python.exe -m newscollector browser-launch --url https://data.people.com.cn/rmrb/
+$py = ".\.venv\Scripts\python.exe"
+& $py -m newscollector browser-launch --url https://data.people.com.cn/rmrb/
 ```
 
-### 小样本
+在独立窗口手动登录并保持打开，后续命令可在另一个终端执行。尤其在访问第 20 页以后的历史记录时，需用有权限的账号复核。CDP 连通仅表明浏览器可用，实际权限以受限页响应和审计结果为准。`--cdp-url` 只传给 people_daily，光明日报默认独立无头运行。probe 不读取 CDP 登录态。不要在命令、配置或报告中粘贴 Cookie 或令牌。
 
-使用独立方案名。每个来源最多请求一个逻辑检索页、处理五个正文任务。容量探测也消耗页预算，光明日报的单个逻辑页可能包含多次原始翻页。预算耗尽后未处理的任务保留为 pending。若未启动 CDP，请省略最后的 `--cdp-url` 和地址。
+### 四报历史小样本
+
+每个时间段先对四报各做一次单页 probe，再用独立配置目录、数据库和归档限量采集。脚本只复制配置，按日期改写副本中的检索区间。每次运行使用新的样本目录。每报最多 1 个逻辑检索页、5 个正文任务，容量判断也占页预算，光明日报的逻辑页可能涉及多次原始翻页。零命中或仅完成容量判断时可能没有正文。若连续两次定位失败，请停止并检查诊断。站点行为见仓库中的 `docs/newspaper-discovery.md`。
 
 ```powershell
-.\.venv\Scripts\python.exe -m newscollector plan create --config config/rider_four_newspapers.yaml --name rider-sample
-.\.venv\Scripts\python.exe -m newscollector run --plan rider-sample --max-pages 1 --max-articles 5 --cdp-url http://127.0.0.1:9222
-.\.venv\Scripts\python.exe -m newscollector status --plan rider-sample
-.\.venv\Scripts\python.exe -m newscollector audit --plan rider-sample --json
-.\.venv\Scripts\python.exe -m newscollector export --plan rider-sample --carrier newspaper --out data/exports/sample
+$py = ".\.venv\Scripts\python.exe"
+$batch = Get-Date -Format yyyyMMdd-HHmmss-fff
+$papers = @("workercn_grrb", "people_daily", "cyol_zgqnb", "gmw_gmrb")
+foreach ($month in @("2020-01", "2023-01", "2026-11")) {
+    $start = "$month-01"
+    $end = "$month-07"
+    $sample = "rider-sample-$month-$batch"
+    $root = "data/samples/$sample"
+    $cfg = "$root/config/rider_four_newspapers.yaml"
+    & $py -c "import sys,shutil,yaml; from pathlib import Path; p=Path(sys.argv[1]); shutil.copytree('config',p.parent); d=yaml.safe_load(p.read_text(encoding='utf-8')); d['search'].update(start_date=sys.argv[2],end_date=sys.argv[3]); p.write_text(yaml.safe_dump(d,allow_unicode=True),encoding='utf-8')" $cfg $start $end
+    if ($LASTEXITCODE -ne 0) { throw "样本配置生成失败" }
+    foreach ($paper in $papers) {
+        & $py -m newscollector probe --config $cfg --source $paper --keyword 外卖骑手 --start $start --end $end
+        if ($LASTEXITCODE -ne 0) { Write-Warning "$paper 探测未通过，请核对诊断和权限" }
+    }
+    & $py -m newscollector plan create --config $cfg --name $sample
+    if ($LASTEXITCODE -ne 0) { throw "样本计划创建失败" }
+    & $py -m newscollector run --config $cfg --plan $sample --max-pages 1 --max-articles 5 --cdp-url http://127.0.0.1:9222
+    if ($LASTEXITCODE -ne 0) { throw "样本执行异常" }
+    & $py -m newscollector status --config $cfg --plan $sample
+    & $py -m newscollector audit --config $cfg --plan $sample --json
+    & $py -m newscollector export --config $cfg --plan $sample --carrier newspaper --out "$root/out"
+}
 ```
 
-## 七年范围正式采集
+人工对照原页核查标题、日期、版次、报刊归属、段落、中文标点和嵌套引语。检查 `waiting_auth`、`needs_review`、最近重试时间和覆盖率。历史页面、登录状态、限流与真实覆盖率需用户记录。
 
-在[验收表](docs/newspaper-acceptance.md)确认样本后创建正式方案。每个方案只创建一次。默认并发四报，可重复指定 `--source` 选择一家或多家。需要登录时在 run 和 resume 后加上前述 CDP 选项。不同方案共享已成功下载的相同 URL。
+### 正式计划续跑
+
+已存在的计划直接执行以下命令。省略 `--source` 选择计划内全部来源，可重复指定该参数选择子集。未使用登录态时可去掉 CDP 选项和地址。
 
 ```powershell
+$py = ".\.venv\Scripts\python.exe"
 $plan = "rider-four-newspapers-2020-2026"
-.\.venv\Scripts\python.exe -m newscollector plan create --config config/rider_four_newspapers.yaml
-.\.venv\Scripts\python.exe -m newscollector run --plan $plan
+& $py -m newscollector resume --plan $plan --cdp-url http://127.0.0.1:9222
 ```
 
-按一次 Ctrl+C 停止领取新任务，等待在途请求和提交完成。异常退出后用 resume 恢复 running 任务并清理临时 gzip。已提交页不会重新请求。恢复结果和执行记录中的 `orphan_archives` 列出正文归档目录中没有对应快照的文件。旧版写入该目录的检索响应仍可能列出，程序不会自动移动或删除这些文件。以下命令按需执行。
+仅全新数据库且确认尚无该计划时，先执行一次 `& $py -m newscollector plan create --config config/rider_four_newspapers.yaml`，再执行上述 resume。按一次 Ctrl+C 后等待在途任务提交；异常中断时，下次 resume 会恢复 running 任务并清理临时文件。已提交页不重抓，未提交的下载可能重发。`orphan_archives` 也可能包含旧检索响应，请自行核查。
+
+### 仅恢复人民日报待认证任务
+
+先在独立 Chrome 补登录。以下命令仅重置人民日报索引和详情的待认证任务。随后 resume 也会处理该报其他可领取的任务。
 
 ```powershell
+$py = ".\.venv\Scripts\python.exe"
 $plan = "rider-four-newspapers-2020-2026"
-.\.venv\Scripts\python.exe -m newscollector status --plan $plan
-.\.venv\Scripts\python.exe -m newscollector audit --plan $plan --json
-.\.venv\Scripts\python.exe -m newscollector resume --plan $plan
+& $py -m newscollector retry --plan $plan --stage index --source people_daily --reason waiting_auth
+& $py -m newscollector retry --plan $plan --stage detail --source people_daily --reason waiting_auth
+& $py -m newscollector resume --plan $plan --source people_daily --cdp-url http://127.0.0.1:9222
 ```
 
-### 重试、增量与离线重解析
+### 只读监控、离线重解析与导出
 
-retry 仅重置所选阶段，随后执行 resume。transient 匹配 failed 和 retry_wait，请先核查错误并等待限流解除。认证过期时先重新登录，再按实际阶段重置。分页漂移应先核查页指纹和站点结构，确认后才用 `--reason needs_review`。all 同时匹配上述四种状态。解析失败可在修订模板后执行 reparse，它只读取归档。
+采集中可在第二个终端读取 WAL 快照。
 
 ```powershell
+$py = ".\.venv\Scripts\python.exe"
 $plan = "rider-four-newspapers-2020-2026"
-.\.venv\Scripts\python.exe -m newscollector retry --plan $plan --stage fetch --reason transient
-.\.venv\Scripts\python.exe -m newscollector retry --plan $plan --stage index --source people_daily --reason waiting_auth
-.\.venv\Scripts\python.exe -m newscollector retry --plan $plan --stage detail --source people_daily --reason waiting_auth
-.\.venv\Scripts\python.exe -m newscollector resume --plan $plan --source people_daily --cdp-url http://127.0.0.1:9222
-.\.venv\Scripts\python.exe -m newscollector plan add-keywords --plan $plan --keyword 外卖配送员 --keyword 送餐小哥
-.\.venv\Scripts\python.exe -m newscollector resume --plan $plan
-.\.venv\Scripts\python.exe -m newscollector reparse --plan $plan --source cyol_zgqnb
-.\.venv\Scripts\python.exe -m newscollector export --plan $plan --carrier newspaper --out data/exports/four-newspapers
+& $py -m newscollector status --plan $plan
+& $py -m newscollector audit --plan $plan --json
+```
+
+停采后按需离线重解析，随后导出。reparse 会更新解析结果，单纯导出可跳过该行。重复导出请另选目录以免覆盖同名文件。
+
+```powershell
+$py = ".\.venv\Scripts\python.exe"
+$plan = "rider-four-newspapers-2020-2026"
+& $py -m newscollector reparse --plan $plan --source people_daily
+& $py -m newscollector export --plan $plan --carrier newspaper --out data/exports/four-newspapers
+```
+
+### 其他按需操作
+
+retry 仅重置选定阶段。transient 匹配 failed 和 retry_wait，请先核查错误并等待限流解除。分页漂移应先核查页指纹和站点结构，确认后才用 `--reason needs_review`。all 还包括 waiting_auth 和 needs_review。以下为独立示例，恢复时可使用上面的正式续跑命令。
+
+```powershell
+$py = ".\.venv\Scripts\python.exe"
+$plan = "rider-four-newspapers-2020-2026"
+& $py -m newscollector retry --plan $plan --stage fetch --reason transient
+& $py -m newscollector plan add-keywords --plan $plan --keyword 外卖配送员 --keyword 送餐小哥
+& $py -m newscollector reparse --plan $plan --source cyol_zgqnb
 ```
 
 `--carrier` 可选 newspaper、website、unknown、all，仅筛选正文。省略或指定 all 时，四报导出全部载体，纯 RingData 方案保留 M1 导出格式。使用自定义存储路径时，每条命令传入相同的 `--config`。导出目录请按批次分开，避免覆盖同名文件。
+
+可参照[原四报验收表](docs/newspaper-acceptance.md)记录样本。不同计划在同一数据库内共享已成功下载的相同 URL，跨报使用前仍须核验来源。
 

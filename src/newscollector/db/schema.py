@@ -1,4 +1,5 @@
 import sqlite3
+from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
 
@@ -25,6 +26,7 @@ WINDOWS_SQL = f"""CREATE TABLE IF NOT EXISTS windows(
  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ({STATES},'split','partial_capacity')),
  error_msg TEXT, updated_at TEXT NOT NULL,
  source_id TEXT NOT NULL DEFAULT 'ringdata', pagination_state_json TEXT,
+ next_retry_at TEXT, retry_count INTEGER NOT NULL DEFAULT 0,
  CHECK(start_date < end_exclusive), UNIQUE(plan_id,source_id,keyword,start_date,end_exclusive,sort_order));
 """
 SCHEMA = f"""
@@ -48,6 +50,7 @@ CREATE TABLE IF NOT EXISTS index_records(
  detail_url TEXT, original_url TEXT,
  detail_status TEXT NOT NULL DEFAULT 'pending' CHECK(detail_status IN ({STATES})),
  detail_attempts INTEGER NOT NULL DEFAULT 0, detail_error TEXT,
+ next_retry_at TEXT, detail_retry_count INTEGER NOT NULL DEFAULT 0,
  first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL,
  source_id TEXT NOT NULL DEFAULT 'ringdata', carrier TEXT NOT NULL DEFAULT 'unknown',
  edition_raw TEXT, author_raw TEXT, UNIQUE(provider,provider_id));
@@ -62,7 +65,7 @@ CREATE TABLE IF NOT EXISTS url_targets(
  final_url TEXT, domain TEXT NOT NULL,
  fetch_status TEXT NOT NULL DEFAULT 'pending' CHECK(fetch_status IN ({STATES})),
  attempts INTEGER NOT NULL DEFAULT 0, next_retry_at TEXT, last_status_code INTEGER,
- last_error TEXT, updated_at TEXT NOT NULL);
+ retry_count INTEGER NOT NULL DEFAULT 0, last_error TEXT, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS record_targets(
  index_pk INTEGER NOT NULL REFERENCES index_records, target_id INTEGER NOT NULL REFERENCES url_targets,
  link_source TEXT NOT NULL, UNIQUE(index_pk,target_id));
@@ -97,15 +100,35 @@ CREATE INDEX IF NOT EXISTS execution_plan ON executions(plan_id,ended_at);
 """
 
 
+def as_utc(value):
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value)
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def utc_stamp(value):
+    return as_utc(value).isoformat(timespec="microseconds")
+
+
 def migrate(db: sqlite3.Connection):
     if db.in_transaction:
         raise RuntimeError("migrate() must be called outside an active transaction")
+    db.create_function("utc_stamp", 1, utc_stamp, deterministic=True)
+    changed = False
     source = "TEXT NOT NULL DEFAULT 'ringdata'"
     carrier = "TEXT NOT NULL DEFAULT 'unknown'"
+    counter = "INTEGER NOT NULL DEFAULT 0"
     additions = {
+        "snapshots": dict(identity_json="TEXT"),
+        "record_targets": dict(verified_snapshot_id="INTEGER", verify_status="TEXT",
+                               verify_carrier="TEXT", verify_warnings_json="TEXT"),
+        "url_targets": dict(retry_count=counter),
         "query_hits": dict(observed_detail_url="TEXT"),
-        "windows": dict(source_id=source, pagination_state_json="TEXT"),
-        "index_records": dict(source_id=source, carrier=carrier, edition_raw="TEXT", author_raw="TEXT"),
+        "windows": dict(source_id=source, pagination_state_json="TEXT", next_retry_at="TEXT", retry_count=counter),
+        "index_records": dict(source_id=source, carrier=carrier, edition_raw="TEXT", author_raw="TEXT",
+                              next_retry_at="TEXT", detail_retry_count=counter),
         "articles": dict(intro_title="TEXT", carrier=carrier, source_id=source),
     }
     legacy = ("plan_id", "keyword", "start_date", "end_exclusive", "sort_order")
@@ -123,7 +146,19 @@ def migrate(db: sqlite3.Connection):
                 existing = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
                 for name, definition in fields.items():
                     if name not in existing:
+                        changed = True
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+                        # Legacy HTTP attempts include short retries. Reserve one scheduled retry
+                        # for prior failures, leaving never-requested cooldown rows at zero.
+                        if table == "url_targets" and name == "retry_count":
+                            db.execute("""UPDATE url_targets SET retry_count=1
+                                WHERE fetch_status='retry_wait' AND attempts>0""")
+                        if name == "detail_retry_count":
+                            db.execute("""UPDATE index_records SET detail_retry_count=1
+                                WHERE detail_status='retry_wait' AND detail_attempts>0""")
+                if table in ("windows", "index_records", "url_targets"):
+                    db.execute(f"""UPDATE {table} SET next_retry_at=utc_stamp(next_retry_at)
+                        WHERE next_retry_at IS NOT NULL AND next_retry_at!=utc_stamp(next_retry_at)""")
             if legacy_indexes:
                 objects = db.execute("""SELECT name,sql FROM sqlite_master WHERE tbl_name='windows'
                     AND type IN ('index','trigger') AND sql IS NOT NULL""").fetchall()
@@ -135,8 +170,11 @@ def migrate(db: sqlite3.Connection):
                 for name, sql in objects:
                     if name not in legacy_indexes:
                         db.execute(sql)
+            if changed or legacy_indexes:
+                if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise sqlite3.IntegrityError("Integrity check failed during migration")
                 if db.execute("PRAGMA foreign_key_check").fetchone():
-                    raise sqlite3.IntegrityError("Foreign key violation during windows migration")
+                    raise sqlite3.IntegrityError("Foreign key violation during migration")
     finally:
         if legacy_indexes:
             db.execute("PRAGMA foreign_keys=ON")

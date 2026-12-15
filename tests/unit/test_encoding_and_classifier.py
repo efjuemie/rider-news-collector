@@ -97,3 +97,27 @@ def test_gb_punctuation():
     assert decoded.text == text and decoded.encoding == "gb18030"
     assert "encoding_ambiguous" in decoded.warnings
 
+
+
+@pytest.mark.parametrize("mention", ["too many requests", "noaccess()", "系统繁忙", "访问过于频繁"])
+def test_ordinary_article_mentions(mention):
+    url = "https://news.test/story"
+    body = f"<p>synthetic 报道中引用了提示“{mention}”。</p>" + "<p>这是文章中的普通内容。</p>" * 30
+    assert classify_page(url, url, 200, f"<h1>服务恢复</h1><p>本报讯，用户曾看到“{mention}”。</p>") == "article"
+    assert classify_page(url, url, 200, body) == "article"
+    assert classify_page(url, url, 200, f"<article>{mention}</article>") == "article"
+    assert classify_page(url, url, 429, body) == "rate_limited"
+    assert classify_page(url, url, 401, body) == "waiting_auth"
+
+
+@pytest.mark.parametrize("mention", ["too many requests", "系统繁忙", "访问过于频繁"])
+def test_standalone_rate_prompt(mention):
+    url = "https://news.test/story"
+    assert classify_page(url, url, 200, f"<p>{mention}</p>") == "rate_limited"
+    assert classify_page(url, url, 200, f"<title>{mention}</title><div>请稍后再试</div>") == "rate_limited"
+
+
+def test_noaccess_definition_is_not_a_gate():
+    url = "https://news.test/story"
+    assert classify_page(url, url, 200, "<script>function noaccess(){}</script><p>synthetic</p>") == "article"
+    assert classify_page(url, url, 200, '<body onload="noaccess()">') == "waiting_auth"

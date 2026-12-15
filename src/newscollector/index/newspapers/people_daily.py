@@ -2,29 +2,61 @@ import asyncio
 import hashlib
 import json
 import re
+import unicodedata
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
-from urllib.parse import urljoin, urlsplit
+from html import unescape
+from http.cookiejar import Cookie
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 import httpx
-from lxml import html
+from lxml import etree, html
 from playwright.async_api import async_playwright
 
 from ...archive import HtmlArchive, decompress_http_body
 from ...config import load_config
+from ...parse.base import ParseResult
 from ...parse.pipeline import parse_html
 from ..base import IndexRecordInput, PaginationDrift, validate_page_count
+from ..importer import AUTH_KEY, has_credentials
 from ..planner import Window
 from ..ringdata_cdp import AuthRequiredError
 from .base import CarrierType, DetailResult, PageResult, ProbeResult, SourceCapabilities
 
 ORIGIN = "https://data.people.com.cn"
 CANONICAL = re.compile(r"""href\s*=\s*["']/rmrb/(\d{8}/\d+/[\w-]+)_page["']""")
-LIST_INFO = re.compile(r"(\d{4})年(\d+)月(\d+)日\s*第\s*(\d+)\s*版")
+PAPER_DATE = re.compile(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日")
+PAPER_EDITION = re.compile(r"(?:第\s*)?([\d一二三四五六七八九十]+)\s*版")
+AUTH_FIELD = re.compile(r"""(?:["']""" + AUTH_KEY.pattern + r"""["']|[{,]\s*""" + AUTH_KEY.pattern + r")\s*:", re.I)
 AUTH_SCRIPT = re.compile(
-    r"\bnoaccess\s*\(|\blocation\.(?:replace|assign)\s*\([^)]*/member/login"
-    r"|\blocation(?:\.href)?\s*=\s*[^;\n]*/member/login"
-)
+    r"\bnoaccess\s*\(|\blocation\s*(?:\.\s*(?:replace|assign)\s*\(|(?:\.\s*href)?\s*=)"
+    r"""\s*(?:[\w.]+\s*\+\s*)?["'][^"']*(?:/login\b|/sign[-_]?in\b|/oauth\b|/sso\b)""", re.I)
+
+
+def _check_response(text):
+    if has_credentials(text) or AUTH_FIELD.search(unescape(text)):
+        raise AuthRequiredError()
+    if not text.lstrip().startswith(("{", "[")):
+        return
+
+    def check_object(fields):
+        for key, value in fields:
+            if AUTH_KEY.fullmatch(key) or (isinstance(value, str) and has_credentials(value)):
+                raise AuthRequiredError()
+            if key.lower() in ("code", "status", "error", "errcode") and str(value).lower() in (
+                    "401", "unauthorized", "login_required", "not_logged_in", "invalid_token"):
+                raise AuthRequiredError()
+            if key.lower() in ("message", "msg", "error") and value in ("未登录", "请先登录", "登录已过期"):
+                raise AuthRequiredError()
+            if key.lower() in ("loggedin", "islogin", "authenticated") and value is False:
+                raise AuthRequiredError()
+        return dict(fields)
+
+    try:
+        json.loads(text, object_pairs_hook=check_object)
+    except json.JSONDecodeError:
+        if re.search(r'"' + AUTH_KEY.pattern + r'"\s*:', text, re.I):
+            raise AuthRequiredError() from None
 
 
 @dataclass(frozen=True)
@@ -53,13 +85,190 @@ def build_qs(keyword: str, window: Window) -> dict:
     }
 
 
+def _executable(script):
+    # Treat quoted strings as units so braces and comment markers inside them are inert.
+    tokens = re.finditer(
+        r"""(["'\x60])(?:\\.|(?!\1).)*\1|//[^\r\n]*|/\*.*?\*/|"""
+        r"\bfunction\s+(?P<decl>[$\w]+)\s*\([^)]*\)\s*\{|"
+        r"\b(?:const|let|var)\s+(?P<arrow>[$\w]+)\s*=\s*(?:\([^)]*\)|[$\w]+)\s*=>\s*\{|[{}]",
+        script, re.S)
+    start = depth = 0
+    parts, functions = [], {}
+    for match in tokens:
+        token = match[0]
+        function = match["decl"] or match["arrow"]
+        if depth:
+            if token == "{" or function:
+                depth += 1
+            elif token == "}":
+                depth -= 1
+                if not depth:
+                    functions[name] = script[start:match.start()]
+                    start = match.end()
+        elif token.startswith("/") or function:
+            parts.append(script[start:match.start()])
+            if function:
+                name = function
+                depth = 1
+            start = match.end()
+    parts.append(script[start:])
+    executable = " ".join(parts)
+    for name in set(re.findall(r"([\w$]+)\s*\(", executable)) & functions.keys():
+        executable += " " + _executable(functions[name])
+    return executable
+
+
 def _check_auth(root):
-    if root.xpath('//title[contains(.,"未登录")] | //body[contains(@onload,"noaccess")] | '
-                  '//form[contains(@action,"login") or @id="loginForm" or .//input[@type="password"]]'):
-        raise AuthRequiredError()
-    for script in root.xpath("//script/text()"):
-        if AUTH_SCRIPT.search(script):
+    for field in root.xpath("//input[@name and @value]"):
+        if (field.get("type", "").lower() == "hidden" and AUTH_KEY.fullmatch(field.get("name"))
+                and field.get("value").strip()):
             raise AuthRequiredError()
+    for form in root.xpath("//form"):
+        if ("login" in form.get("action", "").lower() or form.get("id", "").lower() == "loginform"
+                or any(t.lower() == "password" for t in form.xpath(".//input/@type"))):
+            raise AuthRequiredError()
+    for body in root.xpath('//*[@id="FontZoom" or contains(concat(" ",normalize-space(@class)," ")," detail_con ")]'):
+        visible = "".join(body.xpath(".//text()[not(ancestor::script or ancestor::style)]"))
+        if re.fullmatch(r"(?:(?:您)?(?:尚)?未登录[，,。！!]?)?(?:请先登录|请登录|未登录|登录已过期|"
+                        r"(?:请先|请)?登录后(?:方可|才能|可)?(?:查看|阅读)全文)[！!。]*(?:(?:立即|点击)?登录)?",
+                        re.sub(r"\s+", "", visible)):
+            raise AuthRequiredError()
+    for refresh in root.xpath('//meta[@http-equiv]/@content'):
+        if re.search(r"url\s*=.*(?:login|oauth|sso|token=|ticket=)", refresh, re.I):
+            raise AuthRequiredError()
+    scripts = root.xpath("//script/text() | //body/@onload")
+    script = "\n".join(scripts)
+    if re.search(r"\bdocument\s*\.\s*cookie\s*=(?!=)", script) or AUTH_SCRIPT.search(_executable(script)):
+        raise AuthRequiredError()
+
+    if not root.xpath('//*[@id="FontZoom"] | //*[contains(@class,"sreach_li")]'):
+        shell = "".join(root.xpath("//body//text()[not(ancestor::script or ancestor::style)]")).strip()
+        if re.search(r"未登录|请先登录|请登录后|登录已过期", shell) or shell in ("登录", "请登录"):
+            raise AuthRequiredError()
+        if root.xpath('//title[normalize-space(.)="登录" or contains(.,"用户登录") or contains(.,"未登录")]'):
+            raise AuthRequiredError()
+
+
+def checked_document(text):
+    _check_response(text)
+    try:
+        root = html.document_fromstring(text)
+    except (etree.ParserError, ValueError):
+        root = html.document_fromstring("<html></html>")
+    _check_auth(root)
+    return root
+
+
+def _title(value):
+    text = re.sub(r"</?(?:em|b|font|span|strong|mark)\b[^>]*>", "", unescape(value or ""), flags=re.I)
+    return re.sub(r"[\s\u200b-\u200f\u2060\ufeff]", "", unicodedata.normalize("NFKC", text))
+
+
+def _titles_match(record, parsed):
+    expected, main = _title(record.title_raw), _title(parsed.title)
+    if not expected or not main:
+        return False
+
+    def variants(title):
+        result = {title}
+        for match in re.finditer(r"^【([^】]+)】|\(([^()]+)\)$", title):
+            label = match[1] or match[2]
+            if re.search(r"[上下中]篇?$|版$|[一二三四五六七八九十\d]", label):
+                continue
+            if label == _title(parsed.section) or label in {"人文茶座", "人民论坛", "今日谈", "民生观"}:
+                result.add(title[:match.start()] + title[match.end():])
+        return result - {""}
+
+    intro, sub = _title(parsed.intro_title), _title(parsed.subtitle)
+    expected_titles = variants(expected)
+    return any(left + title + right in expected_titles
+               for left in ("", intro) for right in ("", sub) for title in variants(main))
+
+
+def _date(value):
+    match = re.search(r"(\d{4})[-年./]?(\d{1,2})[-月./]?(\d{1,2})", re.sub(r"\s+", "", value))
+    return date(*map(int, match.groups())).isoformat() if match else value
+
+
+def _edition(value):
+    number = re.sub(r"\s+", "", value).removeprefix("第").removesuffix("版")
+    if number.isdecimal():
+        return int(number) or None
+    digits = "一二三四五六七八九"
+    if len(number) == 1 and number in digits:
+        return digits.index(number) + 1
+    if re.fullmatch(f"[{digits}]?十[{digits}]?", number):
+        tens, units = number.split("十")
+        return (digits.index(tens) + 1 if tens else 1) * 10 + (digits.index(units) + 1 if units else 0)
+    return None
+
+
+def _url_ids(url):
+    parts = urlsplit(url)
+    ids = {value for key, values in parse_qs(parts.query).items()
+           if key.replace("_", "").lower() in ("id", "articleid", "docid", "contentid", "newsid")
+           for value in values}
+    match = re.fullmatch(r"/rmrb/(\d{8}/\d+/([\w-]+))_page/?", parts.path)
+    if match:
+        ids.add(match[2])
+    return ids, match[1] if match else None
+
+
+def _identity_errors(root, record, parsed, final_url, index_url):
+    if _title(record.title_raw) and not _titles_match(record, parsed):
+        yield "title_mismatch"
+    for name, expected, actual, normalize in (
+        ("date", record.date_raw, parsed.published_at_raw, _date),
+        ("edition", record.edition_raw, parsed.edition, _edition),
+    ):
+        if expected and actual and normalize(expected) != normalize(actual):
+            yield name + "_mismatch"
+    if (parsed.carrier != "newspaper" or parsed.source_raw != "人民日报"
+            or (record.publisher_raw or "").strip() not in ("", "人民日报")):
+        yield "publisher_mismatch"
+    expected, path = _url_ids(record.detail_url)
+    if index_url:
+        original_ids, original_path = _url_ids(index_url)
+        expected.update(original_ids)
+        path = path or original_path
+    if record.provider_id.startswith("rmrb:") and not record.provider_id.startswith("rmrb:hash:"):
+        path = record.provider_id[5:]
+    if path:
+        expected.add(path.rsplit("/", 1)[-1])
+
+    links = root.xpath('//meta[@property="og:url"]/@content')
+    links.extend(link.get("href") for link in root.xpath("//link[@href and @rel]")
+                 if "canonical" in link.get("rel").lower().split())
+    for comment in root.xpath("//head//comment() | //body/comment() | /comment() | "
+                              "//*[contains(concat(' ',normalize-space(@class),' '),' div_detail ')]/comment()"):
+        text = comment.text or ""
+        if not re.search("上一篇|下一篇|推荐|导航", text) and (match := CANONICAL.search(text)):
+            links.append("/rmrb/" + match[1] + "_page")
+    actual = set(root.xpath(
+        '//*[self::html or self::body or self::main or @id="FontZoom" or '
+        'contains(concat(" ",normalize-space(@class)," ")," div_detail ") or '
+        '(self::article and not(ancestor::article or ancestor::aside or ancestor::ul))]/@data-article-id'))
+    for meta in root.xpath("//meta[@content]"):
+        key = (meta.get("name") or meta.get("property") or "").lower()
+        if key in ("articleid", "article-id", "article:id", "docid", "doc-id"):
+            actual.add(meta.get("content"))
+    for link in links:
+        absolute = urljoin(ORIGIN, link)
+        parts = urlsplit(absolute)
+        if parts.hostname not in ("data.people.com.cn", "paper.people.com.cn") or not parts.path.startswith("/rmrb/"):
+            yield "publisher_mismatch"
+        ids, current_path = _url_ids(absolute)
+        if path and current_path and path != current_path:
+            yield "id_mismatch"
+        actual.update(ids)
+    final_ids, final_path = _url_ids(final_url)
+    if urlsplit(final_url).hostname not in ("data.people.com.cn", "paper.people.com.cn"):
+        yield "publisher_mismatch"
+    if (path and final_path and path != final_path) or len(expected | actual | final_ids) > 1:
+        yield "id_mismatch"
+    if not _title(record.title_raw) and not (
+            expected & actual and record.date_raw and parsed.published_at_raw and record.edition_raw and parsed.edition):
+        yield "title_mismatch"
 
 
 def _clean(root):
@@ -91,7 +300,7 @@ def _publisher(item, url):
 class PeopleDailyAdapter:
     source_id = "people_daily"
 
-    def __init__(self, *, config=None, archive=None, transport=None, cdp_url=None):
+    def __init__(self, *, config=None, archive=None, transport=None, cdp_url=None, abort_check=None):
         cfg = config or load_config()
         self.settings = cfg.newspapers[self.source_id]
         self.templates = cfg.templates
@@ -99,21 +308,90 @@ class PeopleDailyAdapter:
         self.archive = archive
         self.transport = transport
         self.cdp_url = cdp_url
-        self.cookies = httpx.Cookies()
+        self.client = None
+        self.cookie_generation = 0
+        self.failed_generation = None
+        self.cookie_lock = asyncio.Lock()
+        self.abort_check = abort_check
+        self.defer_detail_archive = False
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        await self.aclose()
+
+    async def aclose(self):
+        if self.client is not None:
+            await self.client.aclose()
+            self.client = None
+            self.cookie_generation = 0
+            self.failed_generation = None
+
+    def _check_abort(self):
+        if self.abort_check and self.abort_check():
+            raise RuntimeError("People Daily request aborted")
+
+    def _archive(self, raw, coding, index):
+        self._check_abort()
+        archive = self.archive or HtmlArchive(self.html_dir / "index" if index else self.html_dir)
+        archive.write_bytes(raw, coding)
 
     def capabilities(self):
         return PeopleDailyCapabilities(supports_date_filter=True, supports_sort=True,
                                        page_size=self.settings["page_size"], supports_direct_fulltext=True)
 
     async def _sync_cookies(self):
-        async with async_playwright() as pw:
-            browser = await pw.chromium.connect_over_cdp(self.cdp_url)
-            for cookie in await browser.contexts[0].cookies([self.settings["search_url"], ORIGIN + "/rmrb/pd.html"]):
-                self.cookies.set(cookie["name"], cookie["value"], domain="data.people.com.cn", path=cookie["path"])
+        try:
+            async with async_playwright() as pw:
+                browser = await pw.chromium.connect_over_cdp(self.cdp_url)
+                cookies = await browser.contexts[0].cookies([self.settings["search_url"], ORIGIN + "/rmrb/pd.html"])
+        except Exception:
+            raise AuthRequiredError() from None
+        jar = self.client.cookies.jar
+        jar.clear()
+        for c in cookies:
+            domain = c["domain"]
+            if domain not in ("data.people.com.cn", ".data.people.com.cn", ".people.com.cn"):
+                continue
+            jar.set_cookie(Cookie(0, c["name"], c["value"], None, False, domain,
+                                  domain.startswith("."), domain.startswith("."), c["path"], True,
+                                  c.get("secure", False), None, True, None, None, {}))
+
+    async def _refresh(self, generation):
+        async with self.cookie_lock:
+            self._check_abort()
+            if self.cookie_generation == generation:
+                if self.failed_generation == generation:
+                    raise AuthRequiredError()
+                try:
+                    await self._sync_cookies()
+                except AuthRequiredError:
+                    self.failed_generation = generation
+                    raise
+                self.cookie_generation += 1
 
     async def _get(self, url, *, params=None, probe=False):
-        if self.cdp_url:
-            await self._sync_cookies()
+        self._check_abort()
+        if has_credentials(url):
+            raise AuthRequiredError()
+        if urlsplit(url).hostname != "data.people.com.cn":
+            raise ValueError("Unexpected People Daily host")
+        if self.client is None:
+            self.client = httpx.AsyncClient(transport=self.transport)
+        if self.cdp_url and not self.cookie_generation:
+            await self._refresh(0)
+        generation = self.cookie_generation
+        try:
+            return await self._request(url, params, probe)
+        except AuthRequiredError:
+            if not self.cdp_url:
+                raise
+            await self._refresh(generation)
+            return await self._request(url, params, probe)
+
+    async def _request(self, url, params, probe):
+        self._check_abort()
         headers = {
             "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
@@ -121,27 +399,33 @@ class PeopleDailyAdapter:
             "Accept-Encoding": "identity",
             "Referer": self.settings["search_url"],
         }
-        async with httpx.AsyncClient(transport=self.transport, cookies=self.cookies) as client:
-            async with client.stream("GET", url, params=params, headers=headers) as response:
-                if response.is_stream_consumed:
-                    raw, coding = response.content, "identity"
-                else:
-                    raw = b"".join([chunk async for chunk in response.aiter_raw()])
-                    coding = response.headers.get("Content-Encoding", "identity")
-        if not probe:
-            archive = self.archive or HtmlArchive(self.html_dir / "index" if params is not None else self.html_dir)
-            await asyncio.to_thread(archive.write_bytes, raw, coding)
-        if response.status_code == 401 or "/member/login" in response.headers.get("location", ""):
+        async with self.client.stream("GET", url, params=params, headers=headers) as response:
+            if response.is_stream_consumed:
+                raw, coding = response.content, "identity"
+            else:
+                raw = b"".join([chunk async for chunk in response.aiter_raw()])
+                coding = response.headers.get("Content-Encoding", "identity")
+        self._check_abort()
+        location = response.headers.get("location", "")
+        if (response.status_code == 401 or has_credentials(location)
+                or re.search(r"login|sign[-_]?in|oauth|sso|token=|ticket=", location, re.I)):
             raise AuthRequiredError()
-        if response.status_code == 403:
-            text = decompress_http_body(raw, coding).decode("utf-8-sig", errors="replace")
-            if text.strip():
-                _check_auth(html.document_fromstring(text))
+        if response.is_redirect:
+            response.raise_for_status()
+        data = decompress_http_body(raw, coding)
+        text = data.decode("utf-8-sig", errors="replace")
+        root = checked_document(text)
+        if not probe and params is None and self.defer_detail_archive and response.is_error:
+            response.extensions["detail_result"] = DetailResult(
+                url, None, raw, coding, response.status_code, str(response.url))
+        elif not probe and (params is not None or not self.defer_detail_archive):
+            await asyncio.to_thread(self._archive, raw, coding, params is not None)
         response.raise_for_status()
-        self.cookies.update(response.cookies)
-        text = decompress_http_body(raw, coding).decode("utf-8-sig")
-        root = html.document_fromstring(text)
-        _check_auth(root)
+        if "\ufffd" in text:
+            if params is not None or probe or not self.defer_detail_archive:
+                data.decode("utf-8-sig")
+            else:
+                root = html.document_fromstring("<html></html>")
         return root, raw, coding, response
 
     def validate_carrier(self, record: IndexRecordInput) -> CarrierType:
@@ -161,12 +445,16 @@ class PeopleDailyAdapter:
     def _record(self, item):
         links = item.find_class("open_detail_link")
         info = item.find_class("listinfo")
-        match = LIST_INFO.search(info[0].text_content()) if info else None
-        if not links or not links[0].get("href") or not match:
+        label = info[0].text_content() if info else ""
+        match, number = PAPER_DATE.search(label), PAPER_EDITION.search(label)
+        if not links or not links[0].get("href") or not match or not number:
             raise ValueError("Incomplete People Daily search item")
-        year, month, day, number = map(int, match.groups())
+        year, month, day = map(int, match.groups())
         published = date(year, month, day).isoformat()
-        edition = f"{number:02d}版"
+        page = _edition(number[1])
+        if not page:
+            raise ValueError("Invalid paper edition")
+        edition = f"{page:02d}版"
         title = links[0].text_content().strip()
         canonical = CANONICAL.search(" ".join(c.text or "" for c in item.xpath(".//h3//comment()")))
         if canonical:
@@ -224,16 +512,30 @@ class PeopleDailyAdapter:
     async def fetch_page(self, keyword: str, window: Window, page_state=None) -> PageResult:
         return await self._search(keyword, window, page_state or {})
 
-    def _parse(self, root, record):
+    def _parse(self, root, record, final_url=None, index_url=None):
+        direct = urlsplit(record.detail_url).path == "/rmrb/pd.html"
         _clean(root)
         parsed = parse_html(html.tostring(root, encoding="unicode"), record.detail_url,
-                            record.title_raw, self.templates)
-        # Some bylines have no date span separating the source from the year.
+                            None if direct else record.title_raw, self.templates)
         for info in root.find_class("div_detail"):
             labels = info.find_class("sha_left")
-            if labels and (match := re.match(r"\s*【\s*(.+?)\s*\d{4}年", labels[0].text_content(), re.S)):
-                parsed.source_raw = match[1]
-                break
+            if not labels:
+                continue
+            label = " ".join(node.text_content() for node in labels)
+            if "海外版" in label:
+                parsed.source_raw = "人民日报海外版" if "人民日报" in label else "海外版"
+            elif "人民网" in label:
+                parsed.source_raw = "人民网"
+            elif match := re.match(r"\s*【\s*(.+?)\s*(?=\d{4}\s*年)", label, re.S):
+                parsed.source_raw = match[1].strip()
+            if match := PAPER_DATE.search(label):
+                parsed.published_at_raw = date(*map(int, match.groups())).isoformat()
+            if match := re.search(r"第\s*([^版】]+)版", label) or PAPER_EDITION.search(label):
+                number = _edition(match[1])
+                parsed.edition = f"{number:02d}版" if number else match[0]
+            elif "版" in label and record.edition_raw:
+                parsed.edition = label
+            break
         publisher = parsed.source_raw or record.publisher_raw
         parsed.carrier = self.validate_carrier(replace(record, publisher_raw=publisher))
         published = parsed.published_at_raw or ""
@@ -241,19 +543,29 @@ class PeopleDailyAdapter:
             parsed.published_at_raw = date(*map(int, published.split("-"))).isoformat()
         if parsed.edition and parsed.edition.isdecimal():
             parsed.edition = f"{int(parsed.edition):02d}版"
+        if direct:
+            errors = list(_identity_errors(root, record, parsed, final_url or record.detail_url, index_url))
+            if errors or not parsed.body_text.strip() or parsed.quality_status != "accepted":
+                parsed.quality_status = "needs_review"
+                parsed.quality_warnings.extend(errors)
         return parsed
 
-    def parse_article_html(self, html_text, url, index_title=None):
-        root = html.document_fromstring(html_text)
-        _check_auth(root)
-        return self._parse(root, IndexRecordInput("", index_title or "", detail_url=url))
+    def parse_article_html(self, html_text, url, index_title=None, *, record=None, index_url=None):
+        root = checked_document(html_text)
+        return self._parse(root, record or IndexRecordInput("", index_title or "", detail_url=url), url, index_url)
 
-    async def resolve_detail(self, record: IndexRecordInput) -> DetailResult:
+    async def resolve_detail(self, record: IndexRecordInput, *, index_url=None) -> DetailResult:
         url = record.detail_url
         parts = urlsplit(url or "")
         if (parts.hostname != "data.people.com.cn" or parts.path != "/rmrb/pd.html"
                 or parts.scheme != "https" or self.validate_carrier(record) != "newspaper"):
             raise ValueError("Expected a People Daily database detail")
         root, raw, coding, response = await self._get(url)
-        parsed = self._parse(root, record)
+        try:
+            parsed = await asyncio.to_thread(self._parse, root, record, str(response.url), index_url)
+        except (OSError, MemoryError):
+            raise
+        except Exception as exc:
+            parsed = ParseResult("people_daily", "1", quality_status="needs_review",
+                                 quality_warnings=["parse_error", type(exc).__name__])
         return DetailResult(url, None, raw, coding, response.status_code, str(response.url), parsed)

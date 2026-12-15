@@ -1,9 +1,21 @@
+import json
+
 from rich.console import Console
 from rich.table import Table
 
+from .db.repository import now
+from .db.schema import utc_stamp
 
-def plan_status_summary(repo, plan_id):
-    status, name = repo.db.execute("SELECT status,name FROM plans WHERE plan_id=?", (plan_id,)).fetchone()
+
+def collection_status(metrics, sources, stats):
+    for state in ("retry_wait", "waiting_auth", "needs_review", "failed", "blocked", "unavailable",
+                  "running", "pending"):
+        if any(metrics[s][state] or stats.get(s, {}).get("paused") == state for s in sources):
+            return "failed" if state in ("blocked", "unavailable") else state
+    return "succeeded"
+
+
+def source_metrics(repo, plan_id):
     sources = {}
     for source in repo.plan_sources(plan_id):
         current = repo.db.execute("""SELECT keyword,start_date,end_exclusive,next_page_no,reported_hits,status
@@ -16,25 +28,44 @@ def plan_status_summary(repo, plan_id):
             WHERE plan_id=? AND source_id=?""", (plan_id, source)).fetchone()[0]
         sources[source] = dict(current=dict(current) if current else None, committed_pages=pages,
                                index_records=0, accepted=0, newspaper=0, website=0, unknown=0,
-                               failed=0, blocked=0, waiting_auth=0, needs_review=0, pending=0, stages={})
+                               failed=0, blocked=0, waiting_auth=0, needs_review=0, pending=0, running=0,
+                               succeeded=0, retry_wait=0, unavailable=0, next_retry_at=None,
+                               articles_per_minute=0.0, stages={})
     for source, carrier, count in repo.db.execute(repo.scope + """
             SELECT source_id,carrier,count(*) FROM items GROUP BY source_id,carrier""", (plan_id,)):
         sources[source][carrier] = count
         sources[source]["index_records"] += count
-    for source, count in repo.db.execute(repo.scope + """
-            SELECT t.source_id,count(DISTINCT target_id) FROM targets t JOIN articles USING(target_id)
-            WHERE quality_status='accepted' AND trim(content_raw)<>'' GROUP BY t.source_id""", (plan_id,)):
-        sources[source]["accepted"] = count
+    for source, count, recent in repo.db.execute(repo.scope + """
+            SELECT v.source_id,count(*),count(*) FILTER (WHERE julianday(a.updated_at)>julianday(?2,'-60 seconds')
+                AND julianday(a.updated_at)<=julianday(?2))
+            FROM accepted_links v JOIN articles a USING(article_id)
+            WHERE v.source_rank=1 GROUP BY v.source_id""", (plan_id, now())):
+        sources[source].update(accepted=count, articles_per_minute=float(recent))
     for source, stage, state, count in repo.db.execute(repo.tasks + """
             SELECT source_id,stage,status,count(*) FROM tasks GROUP BY source_id,stage,status""", (plan_id,)):
         metrics = sources[source]
         metrics["stages"].setdefault(stage, {})[state] = count
-        if state != "succeeded":
-            key = {"partial_capacity": "needs_review", "needs_browser": "blocked",
-                   "blocked_or_paywall": "blocked", "unavailable": "failed",
-                   "retry_wait": "failed", "running": "pending"}.get(state, state)
-            metrics[key] += count
-    return dict(plan=name, status=status, sources=sources)
+        key = {"partial_capacity": "needs_review", "needs_browser": "blocked",
+               "blocked_or_paywall": "blocked"}.get(state, state)
+        metrics[key] += count
+    for source, metrics in sources.items():
+        if metrics["retry_wait"]:
+            metrics["next_retry_at"] = min((utc_stamp(stamp) for _, stamp in repo.retry_deadlines(plan_id, source)
+                                             if stamp), default=None)
+    return sources
+
+
+def plan_status_summary(repo, plan_id):
+    status, name = repo.db.execute("SELECT status,name FROM plans WHERE plan_id=?", (plan_id,)).fetchone()
+    sources = source_metrics(repo, plan_id)
+    last = repo.db.execute("""SELECT execution_id,stop_reason,stats_json
+        FROM executions WHERE plan_id=? AND ended_at IS NOT NULL
+        ORDER BY execution_id DESC LIMIT 1""", (plan_id,)).fetchone()
+    stats = json.loads(last[2]) if last and last[2] else {}
+    selected = [s for s in sources if s in stats]
+    return dict(plan=name, status=status, plan_status=status, sources=sources, selected_sources=selected,
+                selected_status=stats.get("selected_status"), execution_id=last[0] if last else None,
+                stop_reason=last[1] if last else None)
 
 
 def plan_audit_summary(repo, plan_id):
@@ -54,6 +85,10 @@ def plan_audit_summary(repo, plan_id):
 
 def render(summary):
     console = Console()
+    console.print(f"plan_status={summary['plan_status']}")
+    if summary["execution_id"] is not None:
+        console.print(f"Last execution #{summary['execution_id']} ({', '.join(summary['selected_sources'])}) "
+                      f"selected_status={summary['selected_status']} stop_reason={summary['stop_reason']}")
     for source, data in summary["sources"].items():
         table = Table(title=f"{summary['plan']} · {source} · {summary['status']}")
         table.add_column("Metric")

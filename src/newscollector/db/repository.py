@@ -5,21 +5,44 @@ from contextlib import contextmanager
 from dataclasses import fields, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qsl, quote, urlsplit
 
-from ..archive import HtmlArchive
+from ..archive import HtmlArchive, decompress_http_body
 from ..config import Config
 from ..fetch.downloader import FetchResult, Snapshot, canonicalize_url
 from ..index.base import IndexPageResult, IndexRecordInput, PaginationDrift, validate_page_count
-from ..index.importer import valid_url
+from ..index.importer import has_credentials, valid_url
 from ..index.newspapers.cyol import CyolPage
+from ..index.newspapers.people_daily import checked_document
 from ..index.planner import Window, bisect_window
 from ..parse.base import ParseResult
-from .schema import TaskStatus, connect
+from .schema import TaskStatus, connect, utc_stamp
 
 
 def now():
-    return datetime.now(timezone.utc).isoformat()
+    return utc_stamp(datetime.now(timezone.utc))
+
+
+def _usable_detail(source, carrier, url):
+    url = (url or "").strip()
+    if not valid_url(url):
+        return None
+    parts = urlsplit(url)
+    host = parts.hostname
+    if source == "people_daily":
+        if carrier == "website":
+            return url if host.endswith(".people.com.cn") and host != "data.people.com.cn" else None
+        for key, value in parse_qsl(parts.query, keep_blank_values=True):
+            if key.lower() in ("position", "pageno") and not (
+                    value.isascii() and value.isdecimal() and (key.lower() == "position" or value.strip("0"))):
+                return None
+        return url if (parts.scheme, host, parts.path) == (
+            "https", "data.people.com.cn", "/rmrb/pd.html") else None
+    domains = {"workercn_grrb": "workercn.cn", "cyol_zgqnb": "cyol.com", "gmw_gmrb": "gmw.cn"}
+    domain = domains.get(source)
+    if domain and host != domain and not host.endswith("." + domain):
+        return None
+    return url
 
 
 class Repository:
@@ -31,6 +54,7 @@ class Repository:
             self.db.execute("BEGIN")
         else:
             self.db = connect(db_path)
+        self.db.create_function("usable_detail", 3, _usable_detail, deterministic=True)
 
     def close(self):
         self.db.close()
@@ -125,9 +149,10 @@ class Repository:
         if window["keyword"] not in keywords:
             keywords.append(window["keyword"])
         evidence["plans"][plan] = observed
-        self.db.execute("""INSERT INTO record_targets VALUES(?,?,?) ON CONFLICT(index_pk,target_id)
-            DO UPDATE SET link_source=excluded.link_source""",
-            (pk, target, json.dumps(evidence, ensure_ascii=False, separators=(",", ":"))))
+        self.db.execute("""INSERT INTO record_targets(index_pk,target_id,link_source,verify_status)
+            VALUES(?,?,?,?) ON CONFLICT(index_pk,target_id) DO UPDATE SET link_source=excluded.link_source""",
+            (pk, target, json.dumps(evidence, ensure_ascii=False, separators=(",", ":")),
+             None if record.source_id == "ringdata" else "pending"))
 
     @staticmethod
     def _direct_key(record):
@@ -139,6 +164,8 @@ class Repository:
 
     def _store_target(self, pk, window, r, stamp):
         url = r.original_url or r.detail_url
+        if not valid_url(url):
+            raise ValueError("Invalid target URL")
         canonical = canonicalize_url(url) if r.original_url else self._direct_key(r)
         if r.original_url and r.source_id != "ringdata":
             # A paper ID survives changes to the search/referral parameters.
@@ -180,6 +207,11 @@ class Repository:
             if not window or number < 1:
                 raise ValueError("Invalid window or page")
             source = window["source_id"]
+            if source in ("workercn_grrb", "people_daily", "cyol_zgqnb") and window["next_page_no"] > 1:
+                for field in ("reported_hits", "page_size"):
+                    value = getattr(page, field)
+                    if value is not None and window[field] is not None and value != window[field]:
+                        raise PaginationDrift(f"Changed {field} during pagination")
             if window["status"] == "needs_review" and number >= window["next_page_no"]:
                 # Legacy RingData explicitly confirms EOF without a count or a data page.
                 # Retain the diagnostic and cursor; never append a page during review.
@@ -192,6 +224,8 @@ class Repository:
                 raise ValueError("Cannot append to needs_review window")
             records = []
             for record in page.records:
+                if has_credentials(record.original_url) or has_credentials(record.detail_url):
+                    raise ValueError("Sensitive index URL")
                 if record.source_id not in ("ringdata", source):
                     raise ValueError("Record source_id conflicts with window source_id")
                 if record.provider not in ("ringdata", source):
@@ -307,7 +341,8 @@ class Repository:
             state = json.dumps(page.next_page_state, ensure_ascii=False) if page.next_page_state is not None else None
             execute("""UPDATE windows SET next_page_no=max(next_page_no,?),updated_at=?,
                     pagination_state_json=?,reported_hits=?,page_size=coalesce(?,page_size),
-                    error_msg=NULL,status=CASE WHEN ? THEN 'succeeded' ELSE status END WHERE window_id=?""",
+                    error_msg=NULL,next_retry_at=NULL,retry_count=0,
+                    status=CASE WHEN ? THEN 'succeeded' ELSE status END WHERE window_id=?""",
                     (number + 1, stamp, state, total, page.page_size, page.is_last, window_id))
 
     def _detail_windows(self, index_pk, plan_id):
@@ -325,7 +360,7 @@ class Repository:
             )""", (index_pk, plan_id, plan_id)).fetchall()
 
     def commit_resolved_url(self, plan_id, index_pk, record, url):
-        if not valid_url(url):
+        if not valid_url(url) or has_credentials(record.detail_url):
             raise ValueError("Invalid resolved URL")
         with self.transaction() as execute:
             windows = self._detail_windows(index_pk, plan_id)
@@ -334,39 +369,125 @@ class Repository:
             for window in windows:
                 self._store_target(index_pk, window, replace(record, original_url=url), now())
             execute("""UPDATE index_records SET original_url=coalesce(original_url,?),
-                detail_status='succeeded',detail_error=NULL WHERE index_pk=?""", (url, index_pk))
+                detail_status='succeeded',detail_error=NULL,next_retry_at=NULL,detail_retry_count=0 WHERE index_pk=?""", (url, index_pk))
+
+    def _direct_target(self, index_pk, plan_id, detail_url, *, refresh=False):
+        row = self.db.execute("SELECT * FROM index_records WHERE index_pk=?", (index_pk,)).fetchone()
+        windows = self._detail_windows(index_pk, plan_id)
+        if not row or not windows or not (row["detail_url"] == detail_url or any(
+                (w["observed_detail_url"] or "").strip() == detail_url for w in windows)):
+            raise ValueError("Unknown direct detail")
+        record = IndexRecordInput(**{f.name: row[f.name] for f in fields(IndexRecordInput)
+                                     if f.name in row.keys()})
+        record = replace(record, original_url=None, detail_url=detail_url)
+        for window in windows:
+            target = self._store_target(index_pk, window, record, now())
+            if refresh:
+                self.db.execute("""UPDATE record_targets SET link_source=json_set(link_source,?,?)
+                    WHERE index_pk=? AND target_id=?""",
+                    (f'$.plans."{window["plan_id"]}".detail_url', detail_url, index_pk, target))
+        if refresh:
+            self.db.execute("UPDATE url_targets SET original_url=?,domain=? WHERE target_id=?",
+                            (detail_url, urlsplit(detail_url).hostname, target))
+        return target
+
+    def _identity(self, target_id, index_pk=None, observed_url=None):
+        row = self.db.execute("""SELECT i.index_pk,i.detail_url,i.provider_id,i.title_raw,i.date_raw,
+                i.edition_raw,i.publisher_raw FROM record_targets r JOIN index_records i USING(index_pk)
+                WHERE r.target_id=? AND (? IS NULL OR r.index_pk=?) ORDER BY i.index_pk LIMIT 1""",
+                (target_id, index_pk, index_pk)).fetchone()
+        if row:
+            if index_pk is None:
+                hit = self.db.execute("""SELECT usable_detail(i.source_id,i.carrier,h.observed_detail_url) AS url
+                    FROM query_hits h JOIN index_records i USING(index_pk)
+                    WHERE h.index_pk=? AND url IS NOT NULL ORDER BY seen_at DESC,window_id DESC,page_no DESC
+                    LIMIT 1""", (row["index_pk"],)).fetchone()
+                observed_url = hit[0] if hit else None
+            return json.dumps(dict(row, observed_detail_url=observed_url), ensure_ascii=False)
+
+    def prior_detail_identity(self, record, row, snapshot):
+        prior = self.db.execute("""SELECT s.* FROM snapshots s JOIN url_targets u USING(target_id)
+            WHERE u.canonical_url=? AND s.content_hash=? AND s.page_class='article'""",
+            (self._direct_key(record), snapshot.raw_path.name.split(".")[0])).fetchone()
+        if prior:
+            return self.snapshot_identity({**row, **prior, "verified": None})
+
+    def snapshot_identity(self, row):
+        """Bind each additional shared link once without changing the original capture."""
+        if row["identity_json"] is None:
+            if row["source_id"] == "people_daily":
+                # A later search hit cannot reconstruct a rejected legacy capture.
+                evidence = self.db.execute("""SELECT i.detail_error,group_concat(a.warnings_json)
+                    FROM index_records i LEFT JOIN articles a ON a.snapshot_id=? AND a.source_id=i.source_id
+                    WHERE i.index_pk=?""", (row["snapshot_id"], row["index_pk"])).fetchone()
+                conflicts = [name + "_mismatch" for name in ("id", "title", "date", "edition", "publisher")
+                             if any(name + "_mismatch" in (value or "") for value in evidence)]
+                if conflicts or row["parse_status"] == "needs_review":
+                    return {**row, "legacy_conflicts": conflicts or ["previously_rejected"]}
+            return row
+        identity = json.loads(row["identity_json"])
+        pk = row["index_pk"]
+        if identity.get("index_pk", pk) != pk:
+            identity = identity.get("shared", {}).get(str(pk))
+            if identity is None:
+                evidence = self._identity(row["target_id"], pk, row["observed_detail_url"])
+                self.db.execute("""UPDATE snapshots SET identity_json=json_insert(identity_json,?,json(?))
+                    WHERE snapshot_id=?""", (f'$.shared."{pk}"', evidence, row["snapshot_id"]))
+                identity = json.loads(evidence)
+        return {**row, **identity}
+
+    def record_detail_failure(self, index_pk, plan_id, url, snapshot, state, message, execution_id, deadline, count):
+        # Called inside the detail attempt transaction.
+        target = self._direct_target(index_pk, plan_id, url)
+        result = FetchResult(state, 1, [snapshot], message, deadline)
+        self._commit_fetch_result(target, result, execution_id, count, self._identity(target, index_pk, url))
 
     def commit_direct_detail(self, index_pk: int, raw_bytes: bytes, content_encoding: str,
                              status_code: int, final_url: str, detail_url: str, parse_result: ParseResult,
-                             archive: HtmlArchive, source_id=None, carrier=None, *, plan_id=None) -> int:
-        if not valid_url(detail_url) or not 200 <= status_code < 300:
+                             archive: HtmlArchive, source_id=None, carrier=None, *, plan_id=None,
+                             snapshot=None, execution_id=None) -> int:
+        if not valid_url(detail_url) or not valid_url(final_url) or not 200 <= status_code < 300:
             raise ValueError("Expected a valid successful detail response")
-        with self.transaction() as execute:
-            row = execute("SELECT * FROM index_records WHERE index_pk=?", (index_pk,)).fetchone()
-            windows = self._detail_windows(index_pk, plan_id)
-            if not row or not any((w["observed_detail_url"] or row["detail_url"]) == detail_url for w in windows):
-                raise ValueError("Unknown direct detail")
-            record = IndexRecordInput(**{f.name: row[f.name] for f in fields(IndexRecordInput)
-                                         if f.name in row.keys()})
-            for window in windows:
-                observed = replace(record, original_url=None, detail_url=window["observed_detail_url"] or detail_url)
-                target = self._store_target(index_pk, window, observed, now())
+        if snapshot is None:
+            if urlsplit(detail_url).hostname == "data.people.com.cn":
+                checked_document(decompress_http_body(raw_bytes, content_encoding).decode("utf-8-sig", errors="replace"))
             path = archive.write_bytes(raw_bytes, content_encoding or "identity")
-            snap = Snapshot(path, archive.read_decoded(path), status_code, final_url, "article", False)
-            sid = self._commit_fetch_result(target, FetchResult(TaskStatus.SUCCEEDED, 1, [snap]))
-            article = self._commit_parse_result(sid, parse_result, source_id, carrier, None)
-            execute("UPDATE index_records SET detail_status='succeeded',detail_error=NULL WHERE index_pk=?", (index_pk,))
+            snapshot = Snapshot(path, archive.read_decoded(path), status_code, final_url, "article", False)
+        if parse_result.quality_status != "accepted" or not parse_result.body_text.strip():
+            parse_result.quality_status = "needs_review"
+        with self.transaction() as execute:
+            target = self._direct_target(index_pk, plan_id, detail_url,
+                                         refresh=parse_result.quality_status == "accepted")
+            sid = self._commit_fetch_result(target, FetchResult(TaskStatus.SUCCEEDED, 1, [snapshot]),
+                                            identity=self._identity(target, index_pk, detail_url))
+            article = self._commit_parse_result(sid, parse_result, source_id, carrier, None, index_pk)
+            error = None
+            if parse_result.quality_status != "accepted":
+                error = ", ".join(parse_result.quality_warnings) or "Detail parse failed"
+                self.record_attempt("detail", index_pk, execution_id, "DetailReview", error, status_code)
+                execute("UPDATE url_targets SET fetch_status='needs_review',last_error=? WHERE target_id=?",
+                        (error, target))
+            execute("""UPDATE index_records SET detail_status=?,detail_error=?,
+                detail_attempts=detail_attempts+?,next_retry_at=NULL,detail_retry_count=0 WHERE index_pk=?""",
+                    ("needs_review" if error else "succeeded", error, int(bool(error)), index_pk))
             return article
 
-    def commit_fetch_result(self, target_id: int, result: FetchResult, execution_id=None) -> int | None:
+    def commit_fetch_result(self, target_id: int, result: FetchResult, execution_id=None, *,
+                            retry_count=0, record=None) -> int | None:
         with self.transaction():
-            return self._commit_fetch_result(target_id, result, execution_id)
+            identity = (self._identity(target_id, record["index_pk"], record["observed_detail_url"])
+                        if record else self._identity(target_id))
+            return self._commit_fetch_result(target_id, result, execution_id, retry_count, identity)
 
-    def _commit_fetch_result(self, target_id, result, execution_id=None):
+    def _commit_fetch_result(self, target_id, result, execution_id=None, retry_count=0, identity=None):
         execute = self.db.execute
         snapshot_id = None
         stamp = now()
+        if has_credentials(result.error):
+            result.error = "Sensitive URL"
         for s in result.snapshots:
+            if has_credentials(s.final_url):
+                raise ValueError("Sensitive response URL")
             eligible = (result.fetch_status == TaskStatus.SUCCEEDED and s is result.latest
                         and s.page_class == "article")
             parse_status = "pending" if eligible else "unavailable"
@@ -382,6 +503,10 @@ class Repository:
                 RETURNING snapshot_id""", (target_id, digest, s.raw_path.as_posix(),
                 s.decoded.encoding_field(), s.status_code, s.final_url, s.page_class, s.tls_insecure_fallback,
                 parse_status, stamp)).fetchone()
+            # A reused capture must not acquire the retry's identity, even if legacy evidence is NULL.
+            if row is not None and identity:
+                execute("UPDATE snapshots SET identity_json=? WHERE snapshot_id=? AND identity_json IS NULL",
+                        (identity, row[0]))
             if row is None:
                 row = execute("SELECT snapshot_id FROM snapshots WHERE target_id=? AND content_hash=?",
                               (target_id, digest)).fetchone()
@@ -394,20 +519,21 @@ class Repository:
         if result.error and (not last or last.page_class == "redirect"):
             execute("""INSERT INTO attempts(stage,ref_id,execution_id,error_type,error_msg,created_at)
                     VALUES('fetch',?,?,'transient_error',?,?)""", (target_id, execution_id, result.error, stamp))
-        execute("""UPDATE url_targets SET fetch_status=?,attempts=attempts+?,next_retry_at=?,
+        execute("""UPDATE url_targets SET fetch_status=?,attempts=attempts+?,next_retry_at=?,retry_count=?,
                 last_status_code=?,last_error=?,final_url=?,updated_at=? WHERE target_id=?""",
-                (result.fetch_status, result.attempts, result.next_retry_at, last.status_code if last else None,
+                (result.fetch_status, result.attempts, utc_stamp(result.next_retry_at) if result.next_retry_at else None,
+                 retry_count, last.status_code if last else None,
                  result.error, last.final_url if last else None, stamp, target_id))
         return snapshot_id
 
     def commit_parse_result(self, snapshot_id: int, result: ParseResult, *, source_id=None,
-                            carrier=None, intro_title=None) -> int:
+                            carrier=None, intro_title=None, index_pk=None) -> int:
         with self.transaction():
-            return self._commit_parse_result(snapshot_id, result, source_id, carrier, intro_title)
+            return self._commit_parse_result(snapshot_id, result, source_id, carrier, intro_title, index_pk)
 
-    def _commit_parse_result(self, snapshot_id, result, source_id, carrier, intro_title):
+    def _commit_parse_result(self, snapshot_id, result, source_id, carrier, intro_title, index_pk):
         execute = self.db.execute
-        row = execute("""SELECT s.target_id,
+        row = execute("""SELECT s.target_id,s.parse_status,
                            coalesce(nullif(a.source_id,'ringdata'),i.source_id,'ringdata') AS source_id,
                            coalesce(nullif(a.carrier,'unknown'),i.carrier,'unknown') AS carrier
                        FROM snapshots s
@@ -422,13 +548,47 @@ class Repository:
         source_id = next((s for s in (source_id, result.source_id) if s and s != "ringdata"), row["source_id"])
         if carrier is None:
             carrier = result.carrier if result.carrier and result.carrier != "unknown" else row["carrier"]
+        if row["parse_status"] == "needs_review" and execute(
+                """SELECT 1 FROM articles WHERE target_id=? AND snapshot_id<>?
+                   AND quality_status='accepted' AND trim(content_raw)<>''""", (row[0], snapshot_id)).fetchone():
+            result.quality_status = "needs_review"
+            result.quality_warnings.append("previously_rejected")
+        if result.quality_status == "accepted" and not result.body_text.strip():
+            result.quality_status = "needs_review"
+        if index_pk is None and source_id != "ringdata":
+            links = execute("""SELECT index_pk FROM record_targets JOIN index_records USING(index_pk)
+                            WHERE target_id=? AND source_id=?""", (row[0], source_id)).fetchall()
+            if len(links) == 1:
+                index_pk = links[0][0]
+        if index_pk is not None:
+            # A rejected replacement must not revoke a previously verified, different article.
+            execute("""UPDATE record_targets SET verified_snapshot_id=?,verify_status=?,verify_carrier=?,
+                       verify_warnings_json=? WHERE target_id=? AND index_pk=? AND
+                       (?='accepted' OR verify_status IS NOT 'accepted' OR verified_snapshot_id=?)""",
+                    (snapshot_id, result.quality_status, carrier, json.dumps(result.quality_warnings, ensure_ascii=False),
+                     row[0], index_pk, result.quality_status, snapshot_id))
+        if result.quality_status != "accepted":
+            # Only the same parser key can overwrite a row. Other versions retain their audit evidence.
+            accepted = execute("""SELECT article_id FROM articles WHERE target_id=?
+                AND parser_name=? AND parser_version=? AND quality_status='accepted' AND trim(content_raw)!=''""",
+                               (row[0], result.parser_name, result.parser_version)).fetchone()
+            if accepted:
+                execute("""UPDATE snapshots SET parse_status='needs_review'
+                    WHERE snapshot_id=? AND NOT EXISTS
+                    (SELECT 1 FROM articles WHERE articles.snapshot_id=snapshots.snapshot_id
+                    AND quality_status='accepted')""", (snapshot_id,))
+                self.record_attempt("parse", snapshot_id, None, "RejectedParse",
+                                    ", ".join(result.quality_warnings) or result.quality_status)
+                return accepted[0]
         article = execute("""INSERT INTO articles(target_id,snapshot_id,parser_name,parser_version,
             template_id,title,subtitle,content_raw,paragraphs_json,author_raw,source_raw,published_at_raw,
             section,edition,body_hash,quality_status,warnings_json,updated_at,intro_title,carrier,source_id)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(target_id,parser_name,parser_version)
             DO UPDATE SET snapshot_id=excluded.snapshot_id,template_id=excluded.template_id,title=excluded.title,
             intro_title=coalesce(nullif(excluded.intro_title,''),articles.intro_title),
-            carrier=excluded.carrier,source_id=excluded.source_id,
+            carrier=excluded.carrier,source_id=CASE WHEN articles.snapshot_id=excluded.snapshot_id
+                AND articles.source_id!='ringdata' AND articles.quality_status='accepted'
+                THEN articles.source_id ELSE excluded.source_id END,
             subtitle=excluded.subtitle,content_raw=excluded.content_raw,paragraphs_json=excluded.paragraphs_json,
             author_raw=excluded.author_raw,source_raw=excluded.source_raw,published_at_raw=excluded.published_at_raw,
             section=excluded.section,edition=excluded.edition,body_hash=excluded.body_hash,
@@ -442,19 +602,25 @@ class Repository:
              intro_title if intro_title is not None else result.intro_title,
              carrier, source_id)).fetchone()[0]
         status = {"accepted": "succeeded", "unavailable": "unavailable"}.get(result.quality_status, "needs_review")
-        execute("UPDATE snapshots SET parse_status=?,parse_profile=? WHERE snapshot_id=?",
-                (status, result.parser_name, snapshot_id))
+        execute("""UPDATE snapshots SET parse_status=?,parse_profile=? WHERE snapshot_id=?
+                AND (?='succeeded' OR NOT EXISTS (SELECT 1 FROM articles
+                     WHERE snapshot_id=? AND quality_status='accepted' AND trim(content_raw)!=''))""",
+                (status, result.parser_name, snapshot_id, status, snapshot_id))
         return article
 
     def record_attempt(self, stage: str, ref_id: int, execution_id: int | None,
                        error_type: str, error_msg: str, status_code=None, duration_ms=None):
-        with self.transaction() as execute:
-            execute("""INSERT INTO attempts(stage,ref_id,execution_id,error_type,error_msg,status_code,
-                    duration_ms,created_at) VALUES(?,?,?,?,?,?,?,?)""",
-                    (stage, ref_id, execution_id, error_type, error_msg, status_code, duration_ms, now()))
+        self.db.execute("""INSERT INTO attempts(stage,ref_id,execution_id,error_type,error_msg,status_code,
+                        duration_ms,created_at) VALUES(?,?,?,?,?,?,?,?)""",
+                        (stage, ref_id, execution_id, error_type, error_msg, status_code, duration_ms, now()))
 
     def recover_interrupted_runs(self):
         with self.transaction() as execute:
+            # Manual retry clears the error but preserves cumulative attempts.
+            execute("""UPDATE url_targets SET last_error=coalesce(last_error,'Interrupted')
+                       WHERE fetch_status='running' AND attempts>0""")
+            execute("""UPDATE index_records SET detail_error=coalesce(detail_error,'Interrupted')
+                       WHERE detail_status='running' AND detail_attempts>0""")
             for table, column in (("plans", "status"), ("windows", "status"), ("index_pages", "status"),
                                   ("index_records", "detail_status"), ("url_targets", "fetch_status"),
                                   ("snapshots", "parse_status")):
@@ -463,11 +629,19 @@ class Repository:
 
     _hits = "FROM query_hits h JOIN windows w USING(window_id) WHERE w.plan_id=?1"
     # Legacy plain-text link sources have no plan restriction.
-    _links = f"""WITH hits AS (SELECT h.* {_hits}), matched AS (
+    _links = f"""WITH hits AS (
+        SELECT h.*,usable_detail(i.source_id,i.carrier,h.observed_detail_url) AS usable_url,
+               CASE WHEN i.source_id='people_daily' AND i.carrier!='website'
+                    THEN usable_detail(i.source_id,i.carrier,i.detail_url) ELSE i.detail_url END AS fallback_url
+        FROM query_hits h JOIN windows w USING(window_id) JOIN index_records i USING(index_pk)
+        WHERE w.plan_id=?1), matched AS (
         SELECT index_pk,json_group_array(DISTINCT keyword) AS keywords,
-               min(observed_detail_url) AS observed_detail_url FROM hits GROUP BY index_pk
+               max(CASE WHEN rn=1 THEN usable_url END) AS observed_detail_url,max(fallback_url) AS fallback_url
+        FROM (SELECT *,row_number() OVER (PARTITION BY index_pk ORDER BY
+              (usable_url IS NOT NULL) DESC,seen_at DESC,window_id DESC,page_no DESC,position ASC) rn
+              FROM hits) GROUP BY index_pk
     ), scoped AS (
-        SELECT r.index_pk,r.target_id,m.keywords,
+        SELECT r.index_pk,r.target_id,m.keywords,r.verify_status,r.verify_carrier,r.verified_snapshot_id,
             CASE WHEN json_valid(r.link_source) THEN
                 CASE json_type(r.link_source,'$.plans."' || ?1 || '"')
                     WHEN 'object' THEN json_extract(r.link_source,'$.plans."' || ?1 || '"')
@@ -477,7 +651,7 @@ class Repository:
                 ELSE '{{}}' END AS evidence
         FROM record_targets r JOIN matched m USING(index_pk)
     ), links AS (
-        SELECT s.index_pk,s.target_id,s.evidence,
+        SELECT s.index_pk,s.target_id,s.evidence,s.verify_status,s.verify_carrier,s.verified_snapshot_id,
             CASE WHEN json_extract(evidence,'$.source')='detail_url'
                  THEN coalesce(json_extract(evidence,'$.detail_url'),u.original_url)
                  ELSE coalesce(json_extract(evidence,'$.original_url'),u.original_url) END AS article_url,
@@ -489,7 +663,9 @@ class Repository:
             CASE WHEN json_type(evidence,'$.detail_url') IS NULL THEN i.detail_url
                  ELSE json_extract(evidence,'$.detail_url') END AS detail_url
         FROM scoped s JOIN index_records i USING(index_pk) JOIN url_targets u USING(target_id)
-        WHERE evidence IS NOT NULL) """
+        WHERE evidence IS NOT NULL AND (i.source_id!='people_daily' OR u.canonical_url NOT LIKE 'direct://%'
+            OR usable_detail(i.source_id,i.carrier,
+                coalesce(json_extract(evidence,'$.detail_url'),u.original_url)) IS NOT NULL)) """
 
     def quality_counts(self, plan_id: int):
         return dict(self.db.execute(self._links + """SELECT quality_status,count(*) FROM articles
@@ -509,10 +685,12 @@ class Repository:
                 CASE WHEN r.index_pk IS NULL THEN i.date_raw ELSE r.date_raw END AS date_raw,
                 CASE WHEN json_type(evidence,'$.summary_raw') IS NULL THEN i.summary_raw
                      ELSE json_extract(evidence,'$.summary_raw') END AS summary_raw,
-                CASE WHEN r.index_pk IS NULL THEN coalesce(matched.observed_detail_url,i.detail_url) ELSE r.detail_url END AS detail_url,
+                CASE WHEN r.index_pk IS NULL THEN coalesce(matched.observed_detail_url,matched.fallback_url)
+                     ELSE r.detail_url END AS detail_url,
                 CASE WHEN json_extract(evidence,'$.source')='detail_url' THEN NULL
                      ELSE r.article_url END AS original_url,
-                CASE WHEN r.article_url IS NOT NULL THEN 'succeeded'
+                CASE WHEN json_extract(evidence,'$.source')='detail_url' THEN i.detail_status
+                     WHEN r.article_url IS NOT NULL THEN 'succeeded'
                      WHEN i.source_id!='ringdata' AND i.detail_status='succeeded' THEN 'pending'
                      ELSE i.detail_status END AS detail_status,
                 i.detail_attempts,i.detail_error,
@@ -532,8 +710,12 @@ class Repository:
                 a.parser_name,a.parser_version,a.quality_status,a.relevance_status,s.raw_path AS raw_html_path,
                 s.fetched_at AS crawl_time FROM ranked a JOIN snapshots s USING(snapshot_id)
                 JOIN url_targets u ON u.target_id=a.target_id JOIN links m ON m.target_id=a.target_id
-                WHERE a.rn=1 ORDER BY a.article_id,m.index_pk""",
-            "window_audit": "SELECT * FROM windows WHERE plan_id=? ORDER BY start_date DESC",
+                JOIN index_records i ON i.index_pk=m.index_pk
+                WHERE a.rn=1 AND ((m.verify_status IS NULL AND a.source_id=i.source_id)
+                    OR m.verify_status='accepted') ORDER BY a.article_id,m.index_pk""",
+            "window_audit": """SELECT window_id,plan_id,keyword,start_date,end_exclusive,parent_id,sort_order,
+                reported_hits,page_size,next_page_no,status,error_msg,updated_at,source_id,pagination_state_json
+                FROM windows WHERE plan_id=? ORDER BY start_date DESC""",
             "crawl_failures": self._links + """SELECT target_id,domain,original_url,fetch_status,last_status_code,last_error,
                 NULL AS article_id,NULL AS quality_status,NULL AS warnings_json
                 FROM url_targets WHERE target_id IN (SELECT target_id FROM links)
@@ -546,19 +728,17 @@ class Repository:
                 FROM url_targets WHERE target_id IN (SELECT target_id FROM links) GROUP BY domain""",
         }
         if unified:
-            queries["articles"] = self.scope + """, ranked AS (
-                SELECT a.*,row_number() OVER (PARTITION BY target_id ORDER BY updated_at DESC,article_id DESC) rn
-                FROM articles a WHERE quality_status='accepted' AND trim(content_raw)<>''
-                AND target_id IN (SELECT target_id FROM targets))
+            queries["articles"] = self.scope + """
                 SELECT a.article_id,a.title,a.subtitle,a.intro_title,a.content_raw,a.paragraphs_json AS paragraphs,
                 m.date_raw AS publication_date_index,a.published_at_raw AS publication_date_page,
-                m.publisher_raw,a.source_raw AS original_source,a.source_id,a.carrier,
+                m.publisher_raw,a.source_raw AS original_source,i.source_id,v.carrier,
                 coalesce(a.author_raw,i.author_raw) AS author,a.section,coalesce(a.edition,i.edition_raw) AS edition,
                 m.article_url,m.detail_url,s.final_url,i.provider_id,m.keywords AS matched_keywords,
                 s.fetched_at AS crawl_time,a.parser_name,a.parser_version,a.quality_status,a.relevance_status,
-                s.raw_path AS raw_html_path FROM ranked a JOIN snapshots s USING(snapshot_id)
-                JOIN links m ON m.target_id=a.target_id JOIN items i ON i.index_pk=m.index_pk
-                WHERE a.rn=1 AND (?2 IS NULL OR a.carrier=?2) ORDER BY a.article_id,m.index_pk"""
+                s.raw_path AS raw_html_path FROM accepted_links v JOIN articles a USING(article_id)
+                JOIN snapshots s USING(snapshot_id)
+                JOIN links m ON m.target_id=v.target_id AND m.index_pk=v.index_pk JOIN items i ON i.index_pk=v.index_pk
+                WHERE (?2 IS NULL OR v.carrier=?2) ORDER BY a.article_id,m.index_pk"""
             queries["crawl_failures"] = self.tasks + """SELECT * FROM tasks
                 WHERE status NOT IN ('pending','running','succeeded') ORDER BY source_id,stage,ref_id"""
             queries["media_coverage"] = self.tasks + """, media(carrier) AS (
@@ -568,11 +748,8 @@ class Repository:
             ), indexed AS (
                 SELECT source_id,carrier,count(*) AS records FROM items GROUP BY source_id,carrier
             ), accepted AS (
-                SELECT source_id,carrier,count(*) AS articles FROM (
-                    SELECT t.source_id,a.carrier,row_number() OVER (
-                        PARTITION BY t.source_id,target_id ORDER BY updated_at DESC,article_id DESC) rn
-                    FROM targets t JOIN articles a USING(target_id)
-                    WHERE quality_status='accepted' AND trim(content_raw)<>'') WHERE rn=1 GROUP BY source_id,carrier
+                SELECT source_id,carrier,count(*) AS articles FROM accepted_links
+                WHERE source_rank=1 GROUP BY source_id,carrier
             ), errors AS (
                 SELECT x.source_id,coalesce(i.carrier,'unknown') AS carrier,count(*) AS failures
                 FROM tasks x LEFT JOIN snapshots s ON x.stage='parse' AND x.ref_id=s.snapshot_id
@@ -605,26 +782,50 @@ class Repository:
     # Reuse the export evidence rules. A shared index record can point at a
     # different target in another plan.
     scope = _links + """, items AS (
-        SELECT i.*,matched.observed_detail_url FROM index_records i JOIN matched USING(index_pk)
+        SELECT i.*,matched.observed_detail_url,matched.fallback_url FROM index_records i JOIN matched USING(index_pk)
     ), targets AS (
         SELECT i.source_id,l.target_id,min(i.index_pk) AS index_pk
         FROM links l JOIN items i USING(index_pk) GROUP BY i.source_id,l.target_id
+    ), accepted_links AS (
+        SELECT i.source_id,l.target_id,l.index_pk,a.article_id,coalesce(l.verify_carrier,a.carrier) AS carrier,
+               row_number() OVER (PARTITION BY i.source_id,l.target_id ORDER BY l.index_pk) AS source_rank
+        FROM links l JOIN items i USING(index_pk) JOIN (
+            SELECT target_id,article_id,snapshot_id,carrier,source_id,row_number() OVER (
+                PARTITION BY target_id ORDER BY updated_at DESC,article_id DESC) AS rn
+            FROM articles WHERE quality_status='accepted' AND trim(content_raw)<>''
+            AND target_id IN (SELECT target_id FROM targets)
+        ) a USING(target_id)
+        WHERE a.rn=1 AND ((l.verify_status IS NULL AND a.source_id=i.source_id) OR
+            (l.verify_status='accepted' AND l.verified_snapshot_id=a.snapshot_id))
     ), details AS (
-        SELECT i.*,coalesce(observed_detail_url,detail_url) AS scoped_url,
+        SELECT i.*,coalesce(observed_detail_url,fallback_url) AS scoped_url,
             CASE WHEN detail_status='succeeded' THEN 'pending' ELSE detail_status END AS scoped_status
-        FROM items i WHERE coalesce(observed_detail_url,detail_url) IS NOT NULL
-        AND NOT EXISTS (SELECT 1 FROM links l WHERE l.index_pk=i.index_pk)
+        FROM items i WHERE coalesce(observed_detail_url,fallback_url) IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM links l WHERE l.index_pk=i.index_pk AND
+            (i.detail_status='succeeded' OR coalesce(json_extract(l.evidence,'$.source'),'')!='detail_url'))
     ) """
 
     # A successful RingData parse can still need newspaper-specific verification.
     _parse_tasks = scope + """, parse_tasks AS (
-        SELECT t.source_id,t.index_pk,s.snapshot_id,a.source_id AS parsed_source,a.carrier AS parsed_carrier,
-               CASE WHEN t.source_id!='ringdata' AND s.parse_status='succeeded'
-                         AND NOT EXISTS (SELECT 1 FROM articles verified
-                             WHERE verified.target_id=s.target_id AND verified.snapshot_id=s.snapshot_id
-                             AND verified.source_id=t.source_id)
-                    THEN 'pending' ELSE s.parse_status END AS status
-        FROM targets t JOIN snapshots s USING(target_id)
+        SELECT i.source_id,i.index_pk,s.snapshot_id,a.source_id AS parsed_source,a.carrier AS parsed_carrier,
+               l.verify_carrier,
+               CASE WHEN i.source_id='ringdata' THEN s.parse_status
+                    WHEN l.verify_status IS NULL AND s.parse_status='succeeded'
+                         AND a.source_id=i.source_id AND a.quality_status='accepted'
+                         AND trim(a.content_raw)<>'' THEN 'succeeded'
+                    WHEN s.parse_status='pending' AND a.article_id IS NULL THEN 'pending'
+                    WHEN l.verified_snapshot_id=s.snapshot_id THEN
+                        CASE l.verify_status WHEN 'accepted' THEN 'succeeded' WHEN 'failed' THEN 'failed'
+                             ELSE 'needs_review' END
+                    WHEN s.parse_status='running' THEN 'running'
+                    WHEN EXISTS (SELECT 1 FROM snapshots newer WHERE newer.target_id=s.target_id
+                        AND newer.snapshot_id>s.snapshot_id AND newer.page_class='article'
+                        AND newer.status_code BETWEEN 200 AND 299) THEN s.parse_status
+                    WHEN s.parse_status='needs_review' AND l.verify_status='accepted'
+                         AND u.canonical_url LIKE 'direct://%' THEN 'needs_review'
+                    ELSE 'pending' END AS status
+        FROM links l JOIN items i USING(index_pk) JOIN snapshots s USING(target_id)
+        JOIN url_targets u USING(target_id)
         LEFT JOIN articles a ON a.article_id=(SELECT article_id FROM articles
             WHERE target_id=s.target_id AND snapshot_id=s.snapshot_id
             ORDER BY updated_at DESC,article_id DESC LIMIT 1)
@@ -636,16 +837,82 @@ class Repository:
         FROM windows WHERE plan_id=?1 AND status!='split'
         UNION ALL SELECT source_id,'detail',index_pk,scoped_status,detail_error,NULL FROM details
         UNION ALL SELECT t.source_id,'fetch',target_id,fetch_status,last_error,last_status_code
-        FROM targets t JOIN url_targets USING(target_id)
+        FROM targets t JOIN url_targets USING(target_id) WHERE canonical_url NOT LIKE 'direct://%'
         UNION ALL SELECT t.source_id,'parse',snapshot_id,t.status,parse_profile,status_code
-        FROM parse_tasks t JOIN snapshots USING(snapshot_id)
+        FROM parse_tasks t JOIN snapshots s USING(snapshot_id)
+        WHERE NOT (t.status='needs_review' AND EXISTS (
+            SELECT 1 FROM articles a JOIN url_targets u USING(target_id)
+            WHERE a.target_id=s.target_id AND u.canonical_url LIKE 'direct://%'
+            AND a.quality_status='accepted' AND a.snapshot_id>s.snapshot_id))
     ) """
+
+    def enforce_retry_limit(self, plan_id, source, maximum, auto=True):
+        # A resumed plan may have reserved retries under a higher limit.
+        for table, column, counter, attempts, error, scope in (
+            ("windows", "status", "retry_count", "0", "error_msg", "plan_id=?1 AND source_id=?2"),
+            ("index_records", "detail_status", "detail_retry_count", "detail_attempts", "detail_error",
+             "index_pk IN (SELECT index_pk FROM details WHERE source_id=?2)"),
+            ("url_targets", "fetch_status", "retry_count", "attempts", "last_error",
+             "target_id IN (SELECT target_id FROM targets WHERE source_id=?2)"),
+        ):
+            # A first request deferred by host cooldown has a deadline but no attempts or retries.
+            self.db.execute(self.scope + f"""UPDATE {table} SET {column}='failed',next_retry_at=NULL,
+                {error}=coalesce({error},'Retry limit reached')
+                WHERE {scope} AND (
+                ({column}='pending' AND (?4=0 OR {counter}>=?3) AND ({counter}>0 OR ({attempts}>0 AND {error} IS NOT NULL)))
+                OR ({column}='retry_wait' AND ((?4=0 AND ({attempts}>0 OR {counter}>0))
+                    OR {counter}>?3 OR (?3=0 AND ({attempts}>0 OR next_retry_at IS NULL)))))""",
+                            (plan_id, source, maximum, auto))
+
+    def ready_tasks(self, plan_id, source, stage, auto, stamp):
+        # Keep plan-specific link evidence in the same scope as retry and export.
+        query, status, due, order = {
+            "index": ("""SELECT * FROM windows WHERE plan_id=?1 AND source_id=?2""",
+                      "status", "next_retry_at", "start_date DESC,end_exclusive DESC,sort_order LIMIT 1"),
+            "detail": (self.scope + "SELECT * FROM details WHERE source_id=?2",
+                       "scoped_status", "next_retry_at", "index_pk"),
+            "fetch": (self.scope + """SELECT u.*,i.index_pk,i.title_raw,i.source_id,i.carrier,i.publisher_raw,i.provider_id,
+                       i.date_raw,i.edition_raw,i.detail_url,i.observed_detail_url,NULL AS verified
+                FROM targets t JOIN items i USING(index_pk) JOIN url_targets u USING(target_id)
+                WHERE t.source_id=?2 AND u.canonical_url NOT LIKE 'direct://%'""", "u.fetch_status", "u.next_retry_at", "t.target_id"),
+        }[stage]
+        return self.db.execute(query + f""" AND ({status}='pending' OR
+            (?3 AND {status}='retry_wait' AND ({due} IS NULL OR utc_stamp({due})<=?4)))
+            ORDER BY {order}""", (plan_id, source, auto, utc_stamp(stamp))).fetchall()
+
+    def claim_article(self, stage, row, auto, stamp, maximum):
+        if stage == "fetch":
+            table, key, status, counter, attempts = "url_targets", "target_id", "fetch_status", "retry_count", "attempts"
+        else:
+            table, key, status = "index_records", "index_pk", "detail_status"
+            counter, attempts = "detail_retry_count", "detail_attempts"
+        # A successful detail from another plan can still be unresolved here.
+        pending = "succeeded" if stage == "detail" and row["detail_status"] == "succeeded" else "pending"
+        return self.db.execute(f"""UPDATE {table} SET {status}='running'
+            WHERE {key}=? AND {counter}<=? AND (next_retry_at IS NULL OR utc_stamp(next_retry_at)<=?)
+            AND ({status}=? OR ({status}='retry_wait' AND ?
+                AND (? > 0 OR ({attempts}=0 AND next_retry_at IS NOT NULL))))
+            RETURNING {counter}""", (row[key], maximum, utc_stamp(stamp), pending, auto, maximum)).fetchone()
+
+    def auth_blocks(self, plan_id, source):
+        return self.db.execute(self.scope + """
+            SELECT 'index',NULL FROM windows WHERE plan_id=?1 AND source_id=?2 AND status='waiting_auth'
+            UNION SELECT 'detail',scoped_url FROM details WHERE source_id=?2 AND scoped_status='waiting_auth'
+            UNION SELECT 'fetch',u.original_url FROM targets t JOIN url_targets u USING(target_id)
+            WHERE t.source_id=?2 AND u.fetch_status='waiting_auth'""", (plan_id, source)).fetchall()
+
+    def retry_deadlines(self, plan_id, source):
+        return self.db.execute(self.scope + """
+            SELECT 'index',next_retry_at FROM windows WHERE plan_id=?1 AND source_id=?2 AND status='retry_wait'
+            UNION ALL SELECT 'detail',next_retry_at FROM details WHERE source_id=?2 AND scoped_status='retry_wait'
+            UNION ALL SELECT 'fetch',u.next_retry_at FROM targets t JOIN url_targets u USING(target_id)
+            WHERE t.source_id=?2 AND u.fetch_status='retry_wait'""", (plan_id, source)).fetchall()
 
     def retry(self, plan_id, sources, stage, reason):
         table, key, column, clear = {
-            "index": ("windows", "window_id", "status", "error_msg=NULL"),
-            "detail": ("index_records", "index_pk", "detail_status", "detail_error=NULL"),
-            "fetch": ("url_targets", "target_id", "fetch_status", "last_error=NULL,next_retry_at=NULL"),
+            "index": ("windows", "window_id", "status", "error_msg=NULL,retry_count=0,next_retry_at=NULL"),
+            "detail": ("index_records", "index_pk", "detail_status", "detail_error=NULL,detail_retry_count=0,next_retry_at=NULL"),
+            "fetch": ("url_targets", "target_id", "fetch_status", "last_error=NULL,retry_count=0,next_retry_at=NULL"),
         }[stage]
         states = {"transient": ["failed", "retry_wait"], "waiting_auth": ["waiting_auth"],
                   "needs_review": ["needs_review"], "all": ["failed", "retry_wait", "waiting_auth", "needs_review"]}
@@ -661,10 +928,14 @@ class Repository:
 
     def snapshots_for_parse(self, plan_id, source, pending=False):
         return self.db.execute(self._parse_tasks + """
-            SELECT s.*,i.title_raw,i.carrier,i.publisher_raw,
+            SELECT s.*,i.index_pk,i.observed_detail_url,i.detail_url,i.title_raw,i.carrier,i.publisher_raw,i.provider_id,i.date_raw,i.edition_raw,
                    CASE WHEN i.source_id='ringdata' THEN coalesce(t.parsed_source,i.source_id)
                         ELSE i.source_id END AS source_id,
-                   CASE WHEN t.parsed_source!='ringdata' THEN nullif(t.parsed_carrier,'unknown') END AS verified
+                   CASE WHEN i.source_id IN ('ringdata',t.parsed_source) THEN nullif(t.parsed_carrier,'unknown')
+                        ELSE t.verify_carrier END AS verified,
+                   EXISTS (SELECT 1 FROM record_targets r JOIN index_records owner USING(index_pk)
+                           WHERE r.target_id=s.target_id AND r.verified_snapshot_id=s.snapshot_id
+                           AND owner.source_id=i.source_id AND s.parse_status!='pending') AS already_counted
             FROM parse_tasks t JOIN items i USING(index_pk) JOIN snapshots s USING(snapshot_id)
             WHERE t.source_id=?2 AND (?3=0 OR t.status='pending')
             ORDER BY s.snapshot_id""", (plan_id, source, pending))

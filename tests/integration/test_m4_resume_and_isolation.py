@@ -227,6 +227,7 @@ async def test_add_keyword(repo, cfg, tmp_path):
 @pytest.mark.parametrize("fault", ["auth", "503"])
 async def test_concurrent_isolation(repo, cfg, fault, tmp_path):
     pid = create(repo, cfg, list_sources())
+    cfg = replace(cfg, retry=replace(cfg.retry, max_idle_wait_seconds=0, jitter_ratio=0))
     barrier = asyncio.Barrier(4)
 
     class Adapter:
@@ -240,7 +241,8 @@ async def test_concurrent_isolation(repo, cfg, fault, tmp_path):
             await asyncio.wait_for(barrier.wait(), 5)
             if fault == "503" and self.source == WORKER:
                 httpx.Response(503, request=httpx.Request("GET", "https://example.invalid")).raise_for_status()
-            url = f"https://example.invalid/{self.source}"
+            url = ("https://data.people.com.cn/rmrb/pd.html?position=0" if self.source == PEOPLE
+                   else f"https://example.invalid/{self.source}")
             record = IndexRecordInput("1", WORD, original_url=None if self.source == PEOPLE else url,
                                       detail_url=url, carrier="newspaper")
             return IndexPageResult(1, [record], True, 1)
@@ -260,7 +262,7 @@ async def test_concurrent_isolation(repo, cfg, fault, tmp_path):
     result = await run_plan(repo, cfg, pid, adapter_factory=Adapter, downloader_transport=transport)
     summary = plan_status_summary(repo, pid)["sources"]
     bad = PEOPLE if fault == "auth" else WORKER
-    assert result["status"] == ("waiting_auth" if fault == "auth" else "failed"), result
+    assert result["status"] == ("waiting_auth" if fault == "auth" else "retry_wait"), result
     assert {s for s, m in summary.items() if m["accepted"] == 1} == set(list_sources()) - {bad}
     if fault == "auth":
         assert tuple(repo.db.execute("""SELECT detail_status,detail_attempts FROM index_records
