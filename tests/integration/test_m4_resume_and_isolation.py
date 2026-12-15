@@ -336,6 +336,7 @@ async def test_cyol_post_and_gbk(repo, cfg):
 
 
 def test_cli_config_and_reports(cfg, tmp_path, monkeypatch):
+    shutil.copyfile("tests/fixtures/keywords.yaml", tmp_path / "config/keywords.yaml")
     monkeypatch.chdir(tmp_path)
     assert "20 windows" in cli("plan", "create", "--config", str(CONFIG))
     for command in ("status", "audit"):

@@ -452,8 +452,15 @@ async def test_scan_checkpoint(repo, local, mode):
     result = await run(repo, local, ok, GmwAdapter(search, archive=archive), stop_event=stop)
     if mode == "stop":
         archive.write_bytes.assert_called_once()
+    if mode == "date":
+        assert calls == list(range(1, 41))
+        assert repo.window_stats(1) == {"succeeded": 1}
+        row, = repo.db.execute("SELECT date_raw,detail_status,detail_error FROM index_records")
+        assert tuple(row) == ("invalid", "needs_review", "invalid_date: 'invalid'")
+        assert not repo.db.execute("SELECT 1 FROM url_targets").fetchall()
+        return
     assert calls == ([1] if mode == "stop" else [1, 2, 3])
-    expected = {"stop": "stopped", "json": "needs_review", "date": "needs_review"}
+    expected = {"stop": "stopped", "json": "needs_review"}
     assert result["stop_reason"] == expected.get(mode, "retry_wait")
     cursor = json.loads(repo.db.execute("SELECT pagination_state_json FROM windows").fetchone()[0])
     assert cursor["raw_page"] == (2 if mode == "stop" else 3)
@@ -641,9 +648,9 @@ async def test_wal_ioerr_during_commit_stops_inflight(repo, local, tmp_path, mon
     trace, errors = [], []
     commit = repo.commit_index_page
 
-    def observe(*args):
+    def observe(*args, **kwargs):
         try:
-            commit(*args)
+            commit(*args, **kwargs)
         except sqlite3.Error as exc:
             errors.append(exc.sqlite_errorcode)
             raise

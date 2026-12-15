@@ -117,6 +117,7 @@ def migrate(db: sqlite3.Connection):
         raise RuntimeError("migrate() must be called outside an active transaction")
     db.create_function("utc_stamp", 1, utc_stamp, deterministic=True)
     changed = False
+    added_hit_status = False
     source = "TEXT NOT NULL DEFAULT 'ringdata'"
     carrier = "TEXT NOT NULL DEFAULT 'unknown'"
     counter = "INTEGER NOT NULL DEFAULT 0"
@@ -125,7 +126,7 @@ def migrate(db: sqlite3.Connection):
         "record_targets": dict(verified_snapshot_id="INTEGER", verify_status="TEXT",
                                verify_carrier="TEXT", verify_warnings_json="TEXT"),
         "url_targets": dict(retry_count=counter),
-        "query_hits": dict(observed_detail_url="TEXT"),
+        "query_hits": dict(observed_detail_url="TEXT", hit_status="TEXT", error_msg="TEXT"),
         "windows": dict(source_id=source, pagination_state_json="TEXT", next_retry_at="TEXT", retry_count=counter),
         "index_records": dict(source_id=source, carrier=carrier, edition_raw="TEXT", author_raw="TEXT",
                               next_retry_at="TEXT", detail_retry_count=counter),
@@ -147,6 +148,8 @@ def migrate(db: sqlite3.Connection):
                 for name, definition in fields.items():
                     if name not in existing:
                         changed = True
+                        if table == "query_hits" and name == "hit_status":
+                            added_hit_status = True
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
                         # Legacy HTTP attempts include short retries. Reserve one scheduled retry
                         # for prior failures, leaving never-requested cooldown rows at zero.
@@ -159,6 +162,31 @@ def migrate(db: sqlite3.Connection):
                 if table in ("windows", "index_records", "url_targets"):
                     db.execute(f"""UPDATE {table} SET next_retry_at=utc_stamp(next_retry_at)
                         WHERE next_retry_at IS NOT NULL AND next_retry_at!=utc_stamp(next_retry_at)""")
+            if added_hit_status:
+                from ..index.newspapers.gmw import parse_pubtime
+
+                # Attempts identify a plan, not the window that supplied the bad date.
+                db.create_function("valid_pubtime", 1, lambda raw: parse_pubtime(raw) is not None)
+                db.execute("""WITH errors AS (
+                    SELECT a.ref_id AS index_pk,e.plan_id,a.error_msg
+                    FROM attempts a LEFT JOIN executions e USING(execution_id)
+                    WHERE a.stage='detail' AND a.error_type='InvalidDate'
+                ), candidates AS (
+                    SELECT DISTINCT h.index_pk,w.plan_id,i.detail_error
+                    FROM query_hits h JOIN windows w USING(window_id) JOIN index_records i USING(index_pk)
+                    WHERE i.provider='gmw_gmrb' AND i.detail_status='needs_review'
+                        AND i.detail_error LIKE 'invalid_date%' AND NOT valid_pubtime(i.date_raw)
+                        AND NOT EXISTS (SELECT 1 FROM record_targets r WHERE r.index_pk=h.index_pk)
+                ), evidence AS (
+                    SELECT c.*,count(*) OVER (PARTITION BY index_pk) AS possible_plans FROM candidates c
+                )
+                UPDATE query_hits AS h SET hit_status='invalid_date',
+                    error_msg=coalesce(e.error_msg,c.detail_error,'invalid_date')
+                FROM evidence c JOIN windows w ON w.plan_id=c.plan_id
+                LEFT JOIN errors e ON e.index_pk=c.index_pk AND (e.plan_id=c.plan_id
+                    OR (e.plan_id IS NULL AND c.possible_plans=1))
+                WHERE h.window_id=w.window_id AND h.index_pk=c.index_pk AND
+                    (e.index_pk IS NOT NULL OR c.possible_plans=1)""")
             if legacy_indexes:
                 objects = db.execute("""SELECT name,sql FROM sqlite_master WHERE tbl_name='windows'
                     AND type IN ('index','trigger') AND sql IS NOT NULL""").fetchall()

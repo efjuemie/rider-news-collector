@@ -113,17 +113,44 @@ $plan = "rider-four-newspapers-2020-2026"
 
 仅全新数据库且确认尚无该计划时，先执行一次 `& $py -m newscollector plan create --config config/rider_four_newspapers.yaml`，再执行上述 resume。按一次 Ctrl+C 后等待在途任务提交；异常中断时，下次 resume 会恢复 running 任务并清理临时文件。已提交页不重抓，未提交的下载可能重发。`orphan_archives` 也可能包含旧检索响应，请自行核查。
 
-### 仅恢复人民日报待认证任务
+### 三处生产故障的恢复顺序
 
-先在独立 Chrome 补登录。以下命令仅重置人民日报索引和详情的待认证任务。随后 resume 也会处理该报其他可领取的任务。
+先按一次 Ctrl+C，等待正式采集进程退出。以下命令沿用现有计划。只在停采后执行 `reparse` 和 `retry`，每条 `resume` 结束后再启动下一条。只有 `resume` 会访问站点。
+
+1. **人民日报**。HTTP 200 的“校验验证码”页会在归档前暂停该报详情请求。离线重解析可识别历史验证码快照，保留原始证据，将没有已验收正文的相关任务转为 `waiting_auth`。同一条记录可能同时在详情和解析阶段计数，请按阶段核对。已有真实正文的快照可通过备用正文容器恢复，须核对标题、日期、版次、稳定 ID 和本报归属。空正文、摘要或错稿仍需复核。
 
 ```powershell
 $py = ".\.venv\Scripts\python.exe"
 $plan = "rider-four-newspapers-2020-2026"
-& $py -m newscollector retry --plan $plan --stage index --source people_daily --reason waiting_auth
+& $py -m newscollector reparse --plan $plan --source people_daily
+& $py -m newscollector audit --plan $plan --json
+```
+
+在独立 Chrome 中手动完成人民数据验证，刷新页面确认能看到正文后，再重置待认证详情并补采。若再次出现验证码，停止重试并检查账号状态。
+
+```powershell
 & $py -m newscollector retry --plan $plan --stage detail --source people_daily --reason waiting_auth
 & $py -m newscollector resume --plan $plan --source people_daily --cdp-url http://127.0.0.1:9222
 ```
+
+若索引阶段也显示 `waiting_auth`，在上述 `resume` 前另执行 `& $py -m newscollector retry --plan $plan --stage index --source people_daily --reason waiting_auth`。
+
+2. **光明日报“送餐员”第 6 页**。保留前 5 页和原始断点。`2003-05-30- 00:00:00` 按 2003 年 5 月 30 日判断范围，9 条均在窗口外时正常结束。入库记录保留原始日期，无法解析的记录单独标为 `needs_review`，可在 `attempts` 查看 `InvalidDate`。
+
+3. **中国青年报“外卖师傅”第 1 页**。检索页显示 0 项、范围 0-0 和“没有找到相应的记录”时确认空结果。空白、验证、提示缺失或计数矛盾的页面仍需复核。
+
+以下两组命令按来源、阶段和原因重置，不能限定关键词。先检查同报是否还有其他待复核索引窗口，避免一并重置。`resume` 也会执行该报其他可领取任务。
+
+```powershell
+& $py -m newscollector retry --plan $plan --stage index --source gmw_gmrb --reason needs_review
+& $py -m newscollector resume --plan $plan --source gmw_gmrb
+
+& $py -m newscollector retry --plan $plan --stage index --source cyol_zgqnb --reason needs_review
+& $py -m newscollector resume --plan $plan --source cyol_zgqnb
+& $py -m newscollector audit --plan $plan --json
+```
+
+核对两处窗口均为 `succeeded`，人民日报新增正文计入 `accepted`，再按下节导出 26 列 `articles.parquet`。
 
 ### 只读监控、离线重解析与导出
 

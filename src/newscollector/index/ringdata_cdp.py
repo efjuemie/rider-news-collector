@@ -30,8 +30,8 @@ AUTH_MESSAGE = re.compile(r"未登录|请先登录|登录.{0,4}(失效|过期)|u
 class AuthRequiredError(RuntimeError):
     status = "waiting_auth"
 
-    def __init__(self):
-        super().__init__("waiting_auth 请在独立 Chrome 完成登录")
+    def __init__(self, message="waiting_auth 请在独立 Chrome 完成登录"):
+        super().__init__(message)
 
 
 class PageDriftError(RuntimeError):

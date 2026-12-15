@@ -15,6 +15,7 @@ from playwright.async_api import async_playwright
 
 from ...archive import HtmlArchive, decompress_http_body
 from ...config import load_config
+from ...fetch.classifier import BODY_XPATH, has_news_body, verification_wall
 from ...parse.base import ParseResult
 from ...parse.pipeline import parse_html
 from ..base import IndexRecordInput, PaginationDrift, validate_page_count
@@ -24,6 +25,7 @@ from ..ringdata_cdp import AuthRequiredError
 from .base import CarrierType, DetailResult, PageResult, ProbeResult, SourceCapabilities
 
 ORIGIN = "https://data.people.com.cn"
+VERIFICATION = "Verification required: validateCode"
 CANONICAL = re.compile(r"""href\s*=\s*["']/rmrb/(\d{8}/\d+/[\w-]+)_page["']""")
 PAPER_DATE = re.compile(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日")
 PAPER_EDITION = re.compile(r"(?:第\s*)?([\d一二三四五六七八九十]+)\s*版")
@@ -119,15 +121,17 @@ def _executable(script):
 
 
 def _check_auth(root):
+    if verification_wall(root):
+        raise AuthRequiredError(VERIFICATION)
     for field in root.xpath("//input[@name and @value]"):
         if (field.get("type", "").lower() == "hidden" and AUTH_KEY.fullmatch(field.get("name"))
                 and field.get("value").strip()):
             raise AuthRequiredError()
     for form in root.xpath("//form"):
-        if ("login" in form.get("action", "").lower() or form.get("id", "").lower() == "loginform"
+        if ("login" in form.get("action", "").lower()
                 or any(t.lower() == "password" for t in form.xpath(".//input/@type"))):
             raise AuthRequiredError()
-    for body in root.xpath('//*[@id="FontZoom" or contains(concat(" ",normalize-space(@class)," ")," detail_con ")]'):
+    for body in root.xpath(BODY_XPATH):
         visible = "".join(body.xpath(".//text()[not(ancestor::script or ancestor::style)]"))
         if re.fullmatch(r"(?:(?:您)?(?:尚)?未登录[，,。！!]?)?(?:请先登录|请登录|未登录|登录已过期|"
                         r"(?:请先|请)?登录后(?:方可|才能|可)?(?:查看|阅读)全文)[！!。]*(?:(?:立即|点击)?登录)?",
@@ -141,7 +145,7 @@ def _check_auth(root):
     if re.search(r"\bdocument\s*\.\s*cookie\s*=(?!=)", script) or AUTH_SCRIPT.search(_executable(script)):
         raise AuthRequiredError()
 
-    if not root.xpath('//*[@id="FontZoom"] | //*[contains(@class,"sreach_li")]'):
+    if not has_news_body(root) and not root.find_class("sreach_li"):
         shell = "".join(root.xpath("//body//text()[not(ancestor::script or ancestor::style)]")).strip()
         if re.search(r"未登录|请先登录|请登录后|登录已过期", shell) or shell in ("登录", "请登录"):
             raise AuthRequiredError()
@@ -214,14 +218,73 @@ def _url_ids(url):
     return ids, match[1] if match else None
 
 
-def _identity_errors(root, record, parsed, final_url, index_url):
-    if _title(record.title_raw) and not _titles_match(record, parsed):
+def _article_scope(root):
+    # A legacy .article may be a body inside the detail, never a sibling or another story.
+    candidates = root.find_class("div_detail") or root.xpath("//main") or root.xpath("//article") or root.find_class("article")
+    if len(candidates) != 1:
+        return None
+    scope = candidates[0]
+    bodies = root.xpath(BODY_XPATH)
+    for node in set(root.xpath("//article | //main") + root.find_class("article")):
+        if node is scope or node in scope.iterancestors():
+            continue
+        if (scope not in node.iterancestors() or node.xpath(".//h1|.//h2|.//h3") or node.find_class("title")
+                or node.find_class("sha_left") or node.tag != "div" or bodies):
+            return None
+        bodies.append(node)
+    if len(bodies) != 1 or scope not in bodies[0].iterancestors():
+        return None
+    body = bodies[0]
+    if "article" in scope.classes and "article" in body.classes:
+        return None
+    if any(parent.tag in ("aside", "footer", "nav") for parent in body.iterancestors()):
+        return None
+    titles = scope.find_class("title") or [node for node in scope.xpath(".//h1|.//h2|.//h3")
+                                          if not {"intro_title", "subtitle", "sub_title"}.intersection(node.classes)]
+    labels = scope.find_class("sha_left")
+    if len(titles) != 1 or not labels or any(
+            node is body or body in node.iterancestors() or node in body.iterancestors() for node in titles + labels):
+        return None
+    return scope, body
+
+
+def _identity_errors(root, scope, body, record, parsed, final_url, index_url):
+    labels = [node.text_content() for node in root.find_class("sha_left")]
+    # Aggregate inline markup in datelines without treating article quotations as metadata.
+    metadata = [node.text_content() for node in body.xpath("preceding::* | following::*")]
+    metadata.extend(body.xpath("ancestor::*/text()"))
+    for label in metadata:
+        text = re.sub(r"^来源[：:]\s*", "", label.strip())
+        if re.match(r"[【《]?\s*[\u4e00-\u9fff]+报\s*[》】]?\s*\d{4}\s*年", text):
+            labels.append(text)
+    for label in labels:
+        prefix = re.split(r"\d{4}\s*年", label, 1)[0].strip(" 【】《》\t\r\n")
+        if prefix and prefix not in ("人民日报", "人民数据") and (
+                PAPER_DATE.search(label) or re.search(r"报|网|刊|社|新闻|海外版", prefix)):
+            yield "publisher_mismatch"
+        for match in PAPER_DATE.finditer(label):
+            if record.date_raw and date(*map(int, match.groups())).isoformat() != _date(record.date_raw):
+                yield "date_mismatch"
+        for number in PAPER_EDITION.findall(label):
+            if record.edition_raw and _edition(number) != _edition(record.edition_raw):
+                yield "edition_mismatch"
+    for meta in root.xpath("//meta[@content]"):
+        keys = {meta.get(attr, "").strip().lower() for attr in ("name", "property")}
+        value = meta.get("content").strip("《》 ")
+        if keys.intersection(("source", "publisher", "og:site_name", "article:publisher", "paper")):
+            if value and value not in ("人民日报", "人民数据"):
+                yield "publisher_mismatch"
+    if any(re.search(r"海外版|人民网|[【《]\s*(?!人民日报)[\u4e00-\u9fff]+报", label) for label in labels):
+        yield "publisher_mismatch"
+    if not _titles_match(record, parsed):
         yield "title_mismatch"
     for name, expected, actual, normalize in (
         ("date", record.date_raw, parsed.published_at_raw, _date),
         ("edition", record.edition_raw, parsed.edition, _edition),
     ):
-        if expected and actual and normalize(expected) != normalize(actual):
+        if not expected or not actual or not normalize(actual):
+            yield name + "_mismatch"
+        elif expected and actual and normalize(expected) != normalize(actual):
             yield name + "_mismatch"
     if (parsed.carrier != "newspaper" or parsed.source_raw != "人民日报"
             or (record.publisher_raw or "").strip() not in ("", "人民日报")):
@@ -236,6 +299,8 @@ def _identity_errors(root, record, parsed, final_url, index_url):
     if path:
         expected.add(path.rsplit("/", 1)[-1])
 
+    if not expected and record.provider_id and not record.provider_id.startswith("rmrb:hash:"):
+        expected.add(record.provider_id)
     links = root.xpath('//meta[@property="og:url"]/@content')
     links.extend(link.get("href") for link in root.xpath("//link[@href and @rel]")
                  if "canonical" in link.get("rel").lower().split())
@@ -244,10 +309,9 @@ def _identity_errors(root, record, parsed, final_url, index_url):
         text = comment.text or ""
         if not re.search("上一篇|下一篇|推荐|导航", text) and (match := CANONICAL.search(text)):
             links.append("/rmrb/" + match[1] + "_page")
-    actual = set(root.xpath(
-        '//*[self::html or self::body or self::main or @id="FontZoom" or '
-        'contains(concat(" ",normalize-space(@class)," ")," div_detail ") or '
-        '(self::article and not(ancestor::article or ancestor::aside or ancestor::ul))]/@data-article-id'))
+    actual = set(scope.xpath("ancestor-or-self::*[self::main or self::article]/@data-article-id | @data-article-id"))
+    actual.update(node.get("data-article-id") for node in root.xpath(BODY_XPATH) + root.find_class("article")
+                  if "data-article-id" in node.attrib)
     for meta in root.xpath("//meta[@content]"):
         key = (meta.get("name") or meta.get("property") or "").lower()
         if key in ("articleid", "article-id", "article:id", "docid", "doc-id"):
@@ -264,11 +328,9 @@ def _identity_errors(root, record, parsed, final_url, index_url):
     final_ids, final_path = _url_ids(final_url)
     if urlsplit(final_url).hostname not in ("data.people.com.cn", "paper.people.com.cn"):
         yield "publisher_mismatch"
-    if (path and final_path and path != final_path) or len(expected | actual | final_ids) > 1:
+    if (path and final_path and path != final_path) or len(expected | actual | final_ids) > 1 or (
+            not expected.intersection(actual)):
         yield "id_mismatch"
-    if not _title(record.title_raw) and not (
-            expected & actual and record.date_raw and parsed.published_at_raw and record.edition_raw and parsed.edition):
-        yield "title_mismatch"
 
 
 def _clean(root):
@@ -384,8 +446,8 @@ class PeopleDailyAdapter:
         generation = self.cookie_generation
         try:
             return await self._request(url, params, probe)
-        except AuthRequiredError:
-            if not self.cdp_url:
+        except AuthRequiredError as exc:
+            if not self.cdp_url or str(exc) == VERIFICATION:
                 raise
             await self._refresh(generation)
             return await self._request(url, params, probe)
@@ -515,9 +577,34 @@ class PeopleDailyAdapter:
     def _parse(self, root, record, final_url=None, index_url=None):
         direct = urlsplit(record.detail_url).path == "/rmrb/pd.html"
         _clean(root)
-        parsed = parse_html(html.tostring(root, encoding="unicode"), record.detail_url,
-                            None if direct else record.title_raw, self.templates)
-        for info in root.find_class("div_detail"):
+        scope = root
+        if direct:
+            selected = _article_scope(root)
+            if not selected:
+                return ParseResult("template", "1", quality_status="needs_review", quality_warnings=["template_miss"])
+            scope, body = selected
+        fragment = html.tostring(scope, encoding="unicode", with_tail=False)
+        parsed = parse_html(fragment, record.detail_url, None if direct else record.title_raw, self.templates)
+        containers = [scope] if direct else root.find_class("div_detail") or [root]
+        if direct:
+            if "template_miss" in parsed.quality_warnings and (
+                    body.get("id") == "articleContent" or "article" in body.classes):
+                # The scoped fragment has exactly one candidate. Keep its original HTML.
+                selector = ('//*[@id="articleContent"]' if body.get("id") == "articleContent" else
+                            '//div[contains(concat(" ",normalize-space(@class)," ")," article ")]')
+                fallback = [dict(tpl, match_xpath=selector, body_xpath=selector) for tpl in self.templates
+                            if tpl["id"] == "people_daily_variant"]
+                if fallback:
+                    parsed = parse_html(fragment, record.detail_url, None, fallback)
+            for field, name in (("intro_title", "intro_title"), ("subtitle", "subtitle"),
+                                ("author_raw", "author"), ("title", "title")):
+                nodes = scope.find_class(name)
+                if not nodes and field == "title":
+                    nodes = [n for tag in ("h1", "h2", "h3") for n in scope.iter(tag)
+                             if not {"intro_title", "subtitle", "sub_title"}.intersection(n.classes)]
+                if nodes and not getattr(parsed, field):
+                    setattr(parsed, field, nodes[0].text_content().strip())
+        for info in containers:
             labels = info.find_class("sha_left")
             if not labels:
                 continue
@@ -526,6 +613,8 @@ class PeopleDailyAdapter:
                 parsed.source_raw = "人民日报海外版" if "人民日报" in label else "海外版"
             elif "人民网" in label:
                 parsed.source_raw = "人民网"
+            elif re.match(r"\s*[【《]?\s*人民日报\s*[》】]?\s*\d{4}\s*年", label):
+                parsed.source_raw = "人民日报"
             elif match := re.match(r"\s*【\s*(.+?)\s*(?=\d{4}\s*年)", label, re.S):
                 parsed.source_raw = match[1].strip()
             if match := PAPER_DATE.search(label):
@@ -533,6 +622,9 @@ class PeopleDailyAdapter:
             if match := re.search(r"第\s*([^版】]+)版", label) or PAPER_EDITION.search(label):
                 number = _edition(match[1])
                 parsed.edition = f"{number:02d}版" if number else match[0]
+                section = label[match.end():].strip(" 】）)")
+                if section:
+                    parsed.section = section
             elif "版" in label and record.edition_raw:
                 parsed.edition = label
             break
@@ -544,7 +636,10 @@ class PeopleDailyAdapter:
         if parsed.edition and parsed.edition.isdecimal():
             parsed.edition = f"{int(parsed.edition):02d}版"
         if direct:
-            errors = list(_identity_errors(root, record, parsed, final_url or record.detail_url, index_url))
+            errors = list(dict.fromkeys(_identity_errors(root, scope, body, record, parsed,
+                                                        final_url or record.detail_url, index_url)))
+            if record.summary_raw and _title(parsed.body_text) == _title(record.summary_raw):
+                errors.append("summary_only")
             if errors or not parsed.body_text.strip() or parsed.quality_status != "accepted":
                 parsed.quality_status = "needs_review"
                 parsed.quality_warnings.extend(errors)

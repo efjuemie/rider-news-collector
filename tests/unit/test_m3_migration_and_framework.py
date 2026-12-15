@@ -88,7 +88,10 @@ def test_migration(tmp_path):
             assert len(repo.list_pending_windows(1, SOURCE)) == 1
 
 
-def test_sources_and_windows(repo, cfg):
+def test_sources_and_windows(repo, tmp_path):
+    folder = shutil.copytree("config", tmp_path / "config")
+    shutil.copyfile("tests/fixtures/keywords.yaml", folder / "keywords.yaml")
+    cfg = load_config(folder / "default.yaml")
     assert cfg.keywords["primary"] == cfg.keywords["tier1_core"] + ["网约配送员"]
     assert len(cfg.keywords["expanded"]) == 16
     assert SOURCE in cfg.newspapers and SOURCE in list_sources()
@@ -320,6 +323,7 @@ def test_probe_refuses_overwrite(tmp_path, monkeypatch):
 def test_plan_sources(tmp_path, mode):
     folder = tmp_path / "config"
     shutil.copytree("config", folder)
+    shutil.copyfile("tests/fixtures/keywords.yaml", folder / "keywords.yaml")
     path = folder / "default.yaml"
     args = ["plan", "create", "--name", "test", "--config", str(path)]
     if mode == "cli":

@@ -37,6 +37,21 @@ class GmwPage(PageResult):
     status: str = "succeeded"
     response_url: str | None = None
     headers: httpx.Headers | None = None
+    invalid_dates: tuple[int, ...] = ()  # One-based positions in the filtered records.
+
+
+def parse_pubtime(raw: object) -> date | None:
+    if not isinstance(raw, str):
+        return None
+    match = re.fullmatch(r"\s*(\d{4})[-./年](\d{1,2})[-./月](\d{1,2})日?[-.,，。]*"
+                         r"(?:(?: +|T)(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?"
+                         r"(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)?)?\s*", raw)
+    if match:
+        try:
+            return date(*map(int, match.groups()))
+        except ValueError:
+            pass
+    return None
 
 
 def parse_jsonp(raw: str | dict) -> dict:
@@ -234,7 +249,7 @@ class GmwAdapter:
         url = item["url"]
         record = IndexRecordInput(
             _provider_id(url), _plain(item["title"]), provider=self.source_id, source_id=self.source_id,
-            publisher_raw=item.get("master"), date_raw=item["pubtime"], detail_url=url,
+            publisher_raw=item.get("master"), date_raw=str(item.get("pubtime")), detail_url=url,
             summary_raw=_plain(item.get("synopsis")),
         )
         return replace(record, carrier=self.validate_carrier(record))
@@ -269,11 +284,16 @@ class GmwAdapter:
                 if isinstance(result, GmwPage):
                     return result
                 total, size, count, items = result
-                records = []
+                by_id = {}
                 for item in items:
-                    day = date.fromisoformat(item["pubtime"].partition(" ")[0])
-                    if window.start_date <= day < window.end_exclusive:
-                        records.append(self._record(item))
+                    day = parse_pubtime(item.get("pubtime"))
+                    if day is None or window.start_date <= day < window.end_exclusive:
+                        record = self._record(item)
+                        previous = by_id.get(record.provider_id)
+                        if previous is None or (previous[1] and day is not None):
+                            by_id[record.provider_id] = (record, day is None)
+                records = [record for record, _ in by_id.values()]
+                invalid = [i for i, (_, bad) in enumerate(by_id.values(), 1) if bad]
             except PaginationDrift:
                 raise
             except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -285,7 +305,7 @@ class GmwAdapter:
                 state["page_no"] = number + 1
                 empty = not records
                 return GmwPage(number, records, last, 0 if empty and number == 1 else None,
-                               size, empty, None if last else state)
+                               size, empty, None if last else state, invalid_dates=tuple(invalid))
             raw += 1
         return GmwPage(number, [], next_page_state=state, status="scan_continue")
 

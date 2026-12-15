@@ -42,6 +42,10 @@ def public(n, host="a.test"):
     return IndexRecordInput(str(n), str(n), original_url=f"https://{host}/{n}")
 
 
+def identified(ident):
+    return f'<meta name="article-id" content="{ident}">' + RAW
+
+
 def paper(n):
     return IndexRecordInput(str(n), TITLE, detail_url=URL + str(n), carrier="newspaper",
                             date_raw="2026-12-13", edition_raw="07版", publisher_raw="人民日报")
@@ -236,7 +240,7 @@ async def test_auth_resume(repo, local):
     calls = []
     def serve(request):
         calls.append(request.url.params["position"])
-        return httpx.Response(401) if len(calls) == 2 else httpx.Response(200, text=RAW)
+        return httpx.Response(401) if len(calls) == 2 else httpx.Response(200, text=identified(calls[-1]))
 
     def adapter():
         return PeopleDailyAdapter(config=local, transport=httpx.MockTransport(serve))
@@ -263,7 +267,7 @@ async def test_failed_evidence_and_reparse(repo, local, conflict, monkeypatch):
         "exception": RAW.replace("路上的", "街上的"),
     }[conflict]
     adapter = PeopleDailyAdapter(config=local, transport=httpx.MockTransport(
-        lambda req: httpx.Response(200, text=bad if req.url.params["position"] == "1" else RAW)))
+        lambda req: httpx.Response(200, text=bad if req.url.params["position"] == "1" else identified(2))))
     if conflict == "exception":
         parse = adapter._parse
         def inject(root, item, *args):
@@ -285,7 +289,7 @@ async def test_failed_evidence_and_reparse(repo, local, conflict, monkeypatch):
 async def test_preserve_accepted(repo, local):
     repo.create_plan("protect", local, [window(local, PEOPLE)])
     repo.commit_index_page(1, IndexPageResult(1, [paper(1)], True))
-    adapter = PeopleDailyAdapter(config=local, transport=httpx.MockTransport(lambda _: httpx.Response(200, text=RAW)))
+    adapter = PeopleDailyAdapter(config=local, transport=httpx.MockTransport(lambda _: httpx.Response(200, text=identified(1))))
     await run(repo, local, ok, adapter)
     original = repo.db.execute("SELECT * FROM articles").fetchone()
     rejected = ParseResult(original["parser_name"], original["parser_version"], body_text="wrong",
@@ -458,7 +462,7 @@ def test_distinct_titles(local, expected, actual):
 def test_detail_metadata(local, change, reason):
     record = replace(paper(1), provider_id="rmrb:20261213/7/correct", detail_url=URL + "1&id=correct",
                      title_raw="" if reason == "title_mismatch" else TITLE)
-    parsed = PeopleDailyAdapter(config=local).parse_article_html(change(RAW), record.detail_url, record=record)
+    parsed = PeopleDailyAdapter(config=local).parse_article_html(change(identified("correct")), record.detail_url, record=record)
     if reason:
         assert parsed.quality_status == "needs_review" and reason in parsed.quality_warnings
         if reason == "date_mismatch":
@@ -499,7 +503,7 @@ async def test_detail_position_boundary(repo, local, url):
     calls = []
     def serve(request):
         calls.append(str(request.url))
-        return httpx.Response(200, text=RAW)
+        return httpx.Response(200, text=identified(1))
 
     await run(repo, local, ok, PeopleDailyAdapter(config=local, transport=httpx.MockTransport(serve)), max_pages=0)
     expected = [url] if url == URL + "0" else []
@@ -527,7 +531,7 @@ async def test_latest_usable_and_export(repo, local):
     repo.create_plan("links", local, [window(local, PEOPLE, str(i)) for i in range(len(links))])
     for i, url in enumerate(links, 1):
         repo.commit_index_page(i, IndexPageResult(1, [replace(paper(1), detail_url=url)], True))
-    adapter = PeopleDailyAdapter(config=local, transport=httpx.MockTransport(lambda _: httpx.Response(200, text=RAW)))
+    adapter = PeopleDailyAdapter(config=local, transport=httpx.MockTransport(lambda _: httpx.Response(200, text=identified(1))))
     await run(repo, local, ok, adapter)
     row, = dict(repo.export_queries(1))["articles"].fetchall()
     assert row["article_url"] == row["detail_url"] == row["final_url"] == URL + "2"
@@ -554,7 +558,7 @@ async def test_reparse_isolation(repo, local, monkeypatch):
     repo.create_plan("date", local, [window(local, PEOPLE)])
     repo.commit_index_page(1, IndexPageResult(1, [paper(1), paper(2)], True))
     adapter = PeopleDailyAdapter(config=local, transport=httpx.MockTransport(lambda req: httpx.Response(
-        200, text=RAW.replace("12月13日", "12月32日") if req.url.params["position"] == "1" else RAW)))
+        200, text=RAW.replace("12月13日", "12月32日") if req.url.params["position"] == "1" else identified(2))))
     await run(repo, local, ok, adapter)
     repo.db.execute("DELETE FROM articles WHERE snapshot_id=2")
     assert runner.reparse(repo, local, 1) == 2
@@ -631,16 +635,16 @@ async def test_redirect_sensitive_link_not_followed(repo, local):
 @pytest.mark.parametrize("label,number", [("第一版", 1), ("八版", 8), ("第十二版", 12), ("第二十版", 20)])
 def test_chinese_edition(local, label, number):
     record = replace(paper(1), edition_raw=f"{number:02d}版")
-    body = RAW.replace("第<span>7</span>版", label)
+    body = identified(1).replace("第<span>7</span>版", label)
     parsed = PeopleDailyAdapter(config=local).parse_article_html(body, record.detail_url, record=record)
     assert parsed.quality_status == "accepted" and parsed.edition == record.edition_raw
 
 
-def test_empty_title_requires_independent_id(local):
+def test_empty_title_rejected_even_with_independent_id(local):
     record = replace(paper(1), title_raw="", detail_url=URL + "1&id=correct")
     adapter = PeopleDailyAdapter(config=local)
     body = '<link rel="canonical" href="/rmrb/pd.html?articleId=correct">' + RAW
-    assert adapter.parse_article_html(body, record.detail_url, record=record).quality_status == "accepted"
+    assert "title_mismatch" in adapter.parse_article_html(body, record.detail_url, record=record).quality_warnings
     incomplete = replace(record, edition_raw=None)
     assert adapter.parse_article_html(body, record.detail_url, record=incomplete).quality_status == "needs_review"
 
@@ -689,7 +693,7 @@ def test_archive_rejects_embedded_sensitive_url(local):
 async def test_legacy_snapshot_migration(repo, local):
     repo.create_plan("legacy", local, [window(local, PEOPLE)])
     repo.commit_index_page(1, IndexPageResult(1, [paper(1)], True))
-    adapter = PeopleDailyAdapter(config=local, transport=httpx.MockTransport(lambda _: httpx.Response(200, text=RAW)))
+    adapter = PeopleDailyAdapter(config=local, transport=httpx.MockTransport(lambda _: httpx.Response(200, text=identified(1))))
     await run(repo, local, ok, adapter)
     repo.db.execute("ALTER TABLE snapshots DROP COLUMN identity_json")
     for column in ("verified_snapshot_id", "verify_status", "verify_carrier", "verify_warnings_json"):
@@ -800,7 +804,7 @@ async def test_bad_gzip_isolated(repo, local):
     repo.create_plan("gzip", local, [window(local, PEOPLE)])
     repo.commit_index_page(1, IndexPageResult(1, [paper(1), paper(2)], True))
     adapter = PeopleDailyAdapter(config=local, transport=httpx.MockTransport(
-        lambda req: httpx.Response(200, text=RAW + "<!--" + req.url.query.decode() + "-->")))
+        lambda req: httpx.Response(200, text=identified(req.url.params["position"]))))
     await run(repo, local, ok, adapter)
     path = repo.db.execute("SELECT raw_path FROM snapshots WHERE snapshot_id=1").fetchone()[0]
     (local.paths.html_dir / path).write_bytes(b"broken")

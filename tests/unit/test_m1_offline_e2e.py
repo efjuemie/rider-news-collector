@@ -157,6 +157,7 @@ def test_cli_and_config(tmp_path, cfg):
     assert local.config_hash == cfg.config_hash and local.paths.db_path.is_relative_to(tmp_path)
     path.write_text(path.read_text(encoding="utf8").replace("8500", "8501"), encoding="utf8")
     assert load_config(path).config_hash != cfg.config_hash
+    shutil.copyfile("tests/fixtures/keywords.yaml", directory / "keywords.yaml")
     runner = CliRunner()
     out = tmp_path / "out"
     for args in (["init"], ["plan", "create", "--name", "demo"], ["export", "--plan", "demo", "--out", str(out)]):

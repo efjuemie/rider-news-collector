@@ -10,6 +10,7 @@ from lxml import html
 
 from ...archive import HtmlArchive, decompress_http_body
 from ...config import load_config
+from ...fetch.classifier import verification_wall
 from ...fetch.encoding import decode_html
 from ...parse.pipeline import parse_html
 from ..base import IndexRecordInput, PaginationDrift, compute_page_fingerprint, validate_page_count
@@ -132,24 +133,43 @@ class CyolAdapter:
                     siteID="", nodeID="0", pageNo=str(number))
         form["pager.offset"] = str(offset)
         decoded, *_ = await self._request(self.settings["search_url"], form=form, probe=probe)
+        if not decoded.text.strip():
+            raise ValueError("Blank CYOL result")
         root = html.document_fromstring(decoded.text)
+        for node in root.xpath("//script|//style|//noscript"):
+            node.drop_tree()
         rows = root.xpath(ROWS)
         text = root.text_content()
-        banner = re.search(r"约有\s*(\d+)\s*项符合", text)
-        empty = not rows and "找不到和您的查询" in text
-        if not banner and not empty:
-            raise ValueError("Missing CYOL result count")
-        total = int(banner[1]) if banner else 0
+        counts = re.findall(r"约有\s*(\d+)\s*项符合", text)
+        ranges = re.findall(r"以下是第\s*(\d+)\s*[-–—~至]\s*(\d+)\s*项", text)
+        legacy = re.search(r"找不到和您的查询.*?相符", text, re.S)
+        if len(counts) > 1 or not (counts or legacy):
+            raise ValueError("Missing or conflicting CYOL result count")
+        total = int(counts[0]) if counts else 0
+        empty = total == 0
+        if empty:
+            banner = re.search(r"约有\s*0\s*项符合\s*(.*?)\s*的查询结果", text, re.S)
+            tokens = banner[1].split() if banner else []
+            if counts and {token.lower() for token in tokens} != {keyword.lower()}:
+                raise ValueError("CYOL result keyword mismatch")
+            lists = root.xpath('//*[@id="result_list"]')
+            modern = (len(lists) == 1 and "中青在线全文检索系统" in text and counts == ["0"]
+                      and ranges == [("0", "0")] and "没有找到相应的记录" in lists[0].text_content())
+            links = any(re.search(r"(?:^|/)(?:pc/content|pad/content|html)/", href.strip(), re.I)
+                        for href in root.xpath("//a/@href"))
+            extra_rows = root.xpath('//*[@id="result_list"]//tr[not(contains(.,"没有找到相应的记录"))]')
+            if (rows or extra_rows or links or not (modern if lists else legacy) or verification_wall(root)
+                    or re.search("验证码|安全验证|人机验证|完成验证|captcha", text, re.I)
+                    or root.xpath('//*[@id="captcha"]|//input[@type="password"]')):
+                raise ValueError("Unconfirmed empty CYOL result")
         count = (total + size - 1) // size
         if (state.get("raw_total", total) != total or state.get("page_count", count) != count
                 or number > max(1, count)):
             raise PaginationDrift("CYOL result count changed during resume")
         last = number >= count
         validate_page_count(number, len(rows), total, size, last)
-        if not total and not empty:
-            raise ValueError("Unconfirmed empty CYOL result")
-        span = re.search(r"以下是第\s*(\d+)\s*-\s*(\d+)\s*项", text)
-        if span and tuple(map(int, span.groups())) != (offset + 1, offset + len(rows)):
+        expected = (offset + 1, offset + len(rows)) if total else (0, 0)
+        if any(tuple(map(int, span)) != expected for span in ranges):
             raise PaginationDrift("Unexpected CYOL result range")
 
         records = {}

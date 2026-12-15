@@ -26,6 +26,10 @@ RECORD = IndexRecordInput("id", "题", detail_url=SEARCH[:-1] + "pd.html")
 def sample(name):
     data = (Path(__file__).parents[1] / "fixtures/newspapers" / f"people_{name}.html").read_bytes()
     assert len(data) <= 10240 and b"synthetic" in data
+    if name == "detail_2026":
+        return b'<meta name="article-id" content="9538a9051da4422e854f520fd5e08d4c">' + data
+    if name == "detail_2020":
+        return b'<meta name="article-id" content="id">' + data
     return data
 
 
@@ -237,7 +241,8 @@ async def test_publisher_excludes_headline_and_summary(tmp_path):
 async def test_historical_detail(tmp_path):
     raw = sample("detail_2020")
     adapter = offline(tmp_path, lambda req: httpx.Response(200, content=raw))
-    detail = await adapter.resolve_detail(replace(RECORD, title_raw="一盏灯，照着回家的路"))
+    detail = await adapter.resolve_detail(replace(RECORD, title_raw="一盏灯，照着回家的路",
+                                                  date_raw="2020-02-09", edition_raw="06版"))
     assert detail.raw_bytes == raw and detail.original_url is None
     parsed = detail.parse_result
     assert (parsed.template_id, parsed.source_id, parsed.carrier) == (SOURCE, SOURCE, "newspaper")
@@ -338,7 +343,8 @@ async def test_position_drift(tmp_path, change, reason):
 async def test_title_variants(tmp_path, title):
     raw = sample("detail_2026").decode().replace("路口", "登录平台后，路口")
     async with offline(tmp_path, lambda _: httpx.Response(200, text=raw)) as adapter:
-        record = replace(RECORD, title_raw=title, date_raw="2026/12/13", edition_raw="第07版")
+        record = replace(RECORD, provider_id="rmrb:20261213/7/9538a9051da4422e854f520fd5e08d4c",
+                         title_raw=title, date_raw="2026/12/13", edition_raw="第07版")
         parsed = (await adapter.resolve_detail(record)).parse_result
         assert parsed.quality_status == "accepted" and parsed.title == "路上的外卖骑手（人文茶座）"
         assert "登录" in parsed.body_text and "ＡＢＣ" in parsed.body_text

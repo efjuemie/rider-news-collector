@@ -2,7 +2,7 @@
 
 2026-12-15 · Windows PowerShell · Python 3.11.16 · 基线 `6b63ca4`
 
-**O3 离线门禁通过。最终全量测试 767 项通过，0 失败，耗时 74.76 秒。** 唯一警告为 urllib3 提示未安装可选 SOCKS 依赖 PySocks。本次未验证 SOCKS 代理。
+**生产修复离线验收通过。最终全量测试 967 项通过，0 失败，耗时 96.96 秒。** 唯一警告为 urllib3 提示未安装可选 SOCKS 依赖 PySocks。本次未验证 SOCKS 代理。
 
 按任务书 §0.1、§7.1，AI 在开发期没有发起真实外网采集，没有登录或操作用户 Chrome，没有访问真实四报历史页面，也没有对用户正式库运行迁移或采集。本文的结果来自本地模拟响应、合成样本、可控时钟和临时 WAL 数据库。文末真实历史验证、受限页权限复核及正式采集均待用户本人执行。
 
@@ -13,9 +13,10 @@
 | 基线 | M1–M4 | 任务书记录 529 项，HEAD 为 6b63ca4 |
 | O1 | B01–B05 | 交接确认通过。当前 O1 专项文件含 71 项，未提供当时独立全量耗时与总数 |
 | O2 | B06–B09 | 交接记录累计 744 项通过。当前 O2 专项文件含 119 项 |
-| O3 | B10、㉑、㉒、文档 | 新增 20 项单元和 3 项集成测试。专项 23 项用时 2.20 秒，最终全量 767 项 |
+| O3 | B10、㉑、㉒、文档 | 新增 20 项单元和 3 项集成测试。专项 23 项用时 2.20 秒，当时全量 767 项 |
+| 生产修复复审 | C1、H1–H5、M1–M5、L1 | 三报专项 200 项，含最终审计新增的 23 项边界回归测试。全量 967 项通过 |
 
-O1 和 O2 已作为工作区增量存在。按当前 pytest 收集结果，除上述三个阶段的专项文件外，原有模块共 554 项，含 M4 集成 11 项、CLI 与导出 15 项、runner 10 项。该统计包含既有模块中新加的用例。历史里程碑数字按任务书和交接记录列示。
+O1 和 O2 已作为工作区增量存在。按 O3 验收时的 pytest 收集结果，除上述三个阶段的专项文件外，原有模块共 554 项，含 M4 集成 11 项、CLI 与导出 15 项、runner 10 项。该统计包含既有模块中新加的用例。历史里程碑数字按任务书和交接记录列示。
 
 ```powershell
 & .\.venv\Scripts\python.exe -m pytest tests/unit/test_o3_monitor_cli_export.py tests/integration/test_o3_concurrency_interrupt_and_migration.py -q --tb=short
@@ -23,7 +24,7 @@ O1 和 O2 已作为工作区增量存在。按当前 pytest 收集结果，除�
 git diff --check
 ```
 
-本次沙箱无法访问系统 pytest 临时目录，在测试进程的 PowerShell 中设置了 `$env:TEMP=(Resolve-Path .pytest_cache).Path` 和 `$env:TMP=$env:TEMP`。常规用户环境可直接运行上列命令。Git 空白检查通过，Windows 的 LF/CRLF 提示为换行转换提醒。
+本次沙箱无法访问系统 pytest 临时目录，在测试进程的 PowerShell 中设置了 `$env:TEMP=(Resolve-Path .pytest_cache).Path` 和 `$env:TMP=$env:TEMP`。常规用户环境可直接运行上列命令。本轮修改范围的 Git 空白检查通过，Windows 的 LF/CRLF 提示为换行转换提醒。
 
 ## B01–B10 验收矩阵
 
@@ -174,17 +175,44 @@ $plan = "rider-four-newspapers-2020-2026"
 
 仅全新数据库且确认尚无该计划时，先执行一次 `& $py -m newscollector plan create --config config/rider_four_newspapers.yaml`，再执行上述 resume。按一次 Ctrl+C 后等待在途任务提交；异常中断时，下次 resume 会恢复 running 任务并清理临时文件。已提交页不重抓，未提交的下载可能重发。`orphan_archives` 也可能包含旧检索响应，请自行核查。
 
-### 仅恢复人民日报待认证任务
+### 三处生产故障的恢复顺序
 
-先在独立 Chrome 补登录。以下命令仅重置人民日报索引和详情的待认证任务。随后 resume 也会处理该报其他可领取的任务。
+先按一次 Ctrl+C，等待正式采集进程退出。以下命令沿用现有计划。只在停采后执行 `reparse` 和 `retry`，每条 `resume` 结束后再启动下一条。只有 `resume` 会访问站点。
+
+1. **人民日报**。HTTP 200 的“校验验证码”页会在归档前暂停该报详情请求。离线重解析保留历史验证码证据。仅当人民日报直连目标的最新有效快照仍为验证页且无已验收正文时，才标记 `waiting_auth`。补采同哈希错稿后，旧验证快照退役为 `unavailable`，重解析后错稿仍为 `needs_review`。同一条记录可能同时在详情和解析阶段计数，请按阶段核对。仅在唯一文章容器中提取正文。两套模板未命中时，可在同一容器内尝试 `#articleContent` 等明确正文区。标题、日期、版次、独立页面 ID 和本报归属须全部核验，请求 URL 不能自证。邻篇、空正文、摘要或身份冲突均不导出。旧快照缺少身份记录且仅因 `template_miss` 被拒时，离线重解析后仍待复核。核查该来源的其他待复核详情后，可用 `retry --plan $plan --stage detail --source people_daily --reason needs_review` 再补采。同哈希响应仍须完整核验，历史身份冲突继续拒收。
 
 ```powershell
 $py = ".\.venv\Scripts\python.exe"
 $plan = "rider-four-newspapers-2020-2026"
-& $py -m newscollector retry --plan $plan --stage index --source people_daily --reason waiting_auth
+& $py -m newscollector reparse --plan $plan --source people_daily
+& $py -m newscollector audit --plan $plan --json
+```
+
+在独立 Chrome 中手动完成人民数据验证，刷新页面确认能看到正文后，再重置待认证详情并补采。若再次出现验证码，停止重试并检查账号状态。
+
+```powershell
 & $py -m newscollector retry --plan $plan --stage detail --source people_daily --reason waiting_auth
 & $py -m newscollector resume --plan $plan --source people_daily --cdp-url http://127.0.0.1:9222
 ```
+
+若索引阶段也显示 `waiting_auth`，在上述 `resume` 前另执行 `& $py -m newscollector retry --plan $plan --stage index --source people_daily --reason waiting_auth`。
+
+2. **光明日报“送餐员”第 6 页**。保留前 5 页和原始断点。`2003-05-30- 00:00:00` 按 2003 年 5 月 30 日判断范围，9 条均在窗口外时正常结束。首次以可写方式打开旧库时，迁移为 `query_hits` 增加 `hit_status` 和 `error_msg`。日期或时间非法的命中标为 `invalid_date`，保留原值并排除在采集和导出范围外。其他计划的合法命中可照常使用。通过 `audit --json` 的 `attempts` 查看本次运行的 `InvalidDate`。迁移前可只读执行 `status` 和 `audit --json`。仅当记录仍为 `needs_review`、错误以 `invalid_date` 开头、日期无效且无关联目标时，才按执行归属或唯一候选计划回填。历史审计不能单独证明同计划各窗口的日期均无效。同页同 ID 混有非法日期时优先保留窗口内合法记录。
+
+3. **中国青年报“外卖师傅”第 1 页**。新版须有中青在线全文检索系统标识、唯一零计数、明确的 0-0 范围和 `#result_list` 内的“没有找到相应的记录”。旧版须有完整的“找不到和您的查询…相符”提示。新版横幅中的查询词不能为空。按空白分词后，每个词都须与请求关键词完全相同，允许重复，忽略大小写。遇验证、结果行、绝对或相对文章链接、统计矛盾均不确认零结果。
+
+以下两组命令按来源、阶段和原因重置，不能限定关键词。先检查同报是否还有其他待复核索引窗口，避免一并重置。`resume` 也会执行该报其他可领取任务。
+
+```powershell
+& $py -m newscollector retry --plan $plan --stage index --source gmw_gmrb --reason needs_review
+& $py -m newscollector resume --plan $plan --source gmw_gmrb
+
+& $py -m newscollector retry --plan $plan --stage index --source cyol_zgqnb --reason needs_review
+& $py -m newscollector resume --plan $plan --source cyol_zgqnb
+& $py -m newscollector audit --plan $plan --json
+```
+
+核对两处窗口均为 `succeeded`，人民日报新增正文计入 `accepted`，再按下节导出 26 列 `articles.parquet`。
 
 ### 只读监控、离线重解析与导出
 

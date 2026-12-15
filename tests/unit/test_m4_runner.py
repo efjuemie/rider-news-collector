@@ -138,9 +138,11 @@ async def test_people_detail_failure_and_retry(repo, local, failure, state):
 
     pid = repo.create_plan("s", local, [replace(WINDOW, source_id="people_daily")])
     url = "https://data.people.com.cn/rmrb/pd.html?id=1"
-    record = IndexRecordInput("1", "路上的外卖骑手（人文茶座）", detail_url=url, carrier="newspaper")
+    record = IndexRecordInput("1", "路上的外卖骑手（人文茶座）", detail_url=url, carrier="newspaper",
+                              date_raw="2026-12-13", edition_raw="07版")
     repo.commit_index_page(1, IndexPageResult(1, [record], True))
     raw = (Path(__file__).parents[1] / "fixtures/newspapers/people_detail_2026.html").read_bytes()
+    raw = b'<meta name="article-id" content="1">' + raw
     responses = [httpx.Response(503 if failure == "http" else 200, content=b"<!-- synthetic --><p></p>"),
                  httpx.Response(200, content=raw)]
     transport = httpx.MockTransport(lambda _: responses.pop(0))

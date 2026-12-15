@@ -51,24 +51,33 @@ templates:
     published_at_xpath: 'translate(substring-before(substring-after(//div[contains(concat(" ", normalize-space(@class), " "), " lai ")]/b, "（"), "日"), "年月 ", "--")'
     edition_xpath: 'substring-before(substring-after(substring-after(//div[contains(concat(" ", normalize-space(@class), " "), " lai ")]/b, "（"), "日"), "）")'
     body_xpath: '//*[@id="articleContent"]'
-  - id: people_daily
+  - &people_daily
+    id: people_daily
     source_id: people_daily
     carrier: newspaper
     domains: [data.people.com.cn]
     path_prefix: /rmrb/pd.html
     verified: true
-    intro_title_xpath: '//div[contains(concat(" ", normalize-space(@class), " "), " div_detail ")]//div[contains(concat(" ", normalize-space(@class), " "), " intro_title ") or contains(concat(" ", normalize-space(@class), " "), " pretitle ") or contains(concat(" ", normalize-space(@class), " "), " sub_title_top ")]'
-    title_xpath: '//div[contains(concat(" ", normalize-space(@class), " "), " div_detail ")]//div[contains(concat(" ", normalize-space(@class), " "), " title ")]'
-    subtitle_xpath: '//div[contains(concat(" ", normalize-space(@class), " "), " div_detail ")]//div[contains(concat(" ", normalize-space(@class), " "), " subtitle ") or contains(concat(" ", normalize-space(@class), " "), " sub_title ")]'
-    author_xpath: '//div[contains(concat(" ", normalize-space(@class), " "), " div_detail ")]//div[contains(concat(" ", normalize-space(@class), " "), " author ")]'
-    source_xpath: 'substring-before(substring-after(//div[contains(concat(" ", normalize-space(@class), " "), " div_detail ")]//div[contains(concat(" ", normalize-space(@class), " "), " sha_left ")], "【"), //div[contains(concat(" ", normalize-space(@class), " "), " div_detail ")]//div[contains(concat(" ", normalize-space(@class), " "), " sha_left ")]/span[1])'
-    published_at_xpath: 'translate(//div[contains(concat(" ", normalize-space(@class), " "), " div_detail ")]//div[contains(concat(" ", normalize-space(@class), " "), " sha_left ")]/span[1], "年月日", "--")'
-    edition_xpath: '//div[contains(concat(" ", normalize-space(@class), " "), " div_detail ")]//div[contains(concat(" ", normalize-space(@class), " "), " sha_left ")]/span[2]'
-    section_xpath: '//div[contains(concat(" ", normalize-space(@class), " "), " div_detail ")]//div[contains(concat(" ", normalize-space(@class), " "), " sha_left ")]/span[3]'
+    intro_title_xpath: '//div[contains(concat(" ", normalize-space(@class), " "), " div_detail ")]//*[contains(concat(" ", normalize-space(@class), " "), " intro_title ") or contains(concat(" ", normalize-space(@class), " "), " pretitle ") or contains(concat(" ", normalize-space(@class), " "), " sub_title_top ")]'
+    title_xpath: '//div[contains(concat(" ", normalize-space(@class), " "), " div_detail ")]//*[contains(concat(" ", normalize-space(@class), " "), " title ")]'
+    subtitle_xpath: '//div[contains(concat(" ", normalize-space(@class), " "), " div_detail ")]//*[contains(concat(" ", normalize-space(@class), " "), " subtitle ") or contains(concat(" ", normalize-space(@class), " "), " sub_title ")]'
+    author_xpath: '//div[contains(concat(" ", normalize-space(@class), " "), " div_detail ")]//*[contains(concat(" ", normalize-space(@class), " "), " author ")]'
+    source_xpath: 'substring-before(substring-after(//div[contains(concat(" ", normalize-space(@class), " "), " div_detail ")]//*[contains(concat(" ", normalize-space(@class), " "), " sha_left ")], "【"), //div[contains(concat(" ", normalize-space(@class), " "), " div_detail ")]//*[contains(concat(" ", normalize-space(@class), " "), " sha_left ")]/span[1])'
+    published_at_xpath: 'translate(//div[contains(concat(" ", normalize-space(@class), " "), " div_detail ")]//*[contains(concat(" ", normalize-space(@class), " "), " sha_left ")]/span[1], "年月日", "--")'
+    edition_xpath: '//div[contains(concat(" ", normalize-space(@class), " "), " div_detail ")]//*[contains(concat(" ", normalize-space(@class), " "), " sha_left ")]/span[2]'
+    section_xpath: '//div[contains(concat(" ", normalize-space(@class), " "), " div_detail ")]//*[contains(concat(" ", normalize-space(@class), " "), " sha_left ")]/span[3]'
     body_xpath: '//div[contains(concat(" ", normalize-space(@class), " "), " div_detail ")]//*[@id="FontZoom"]'
     remove_xpaths:
       - '//nav | //*[@role="navigation" or @id="news"]'
       - '//*[contains(concat(" ", normalize-space(@class), " "), " nav ") or contains(concat(" ", normalize-space(@class), " "), " sha_right ") or contains(concat(" ", normalize-space(@class), " "), " focus_news ")]'
+  - <<: *people_daily
+    id: people_daily_variant
+    match_xpath: &people_body '//*[@id="ozoom" or @id="FontZoom" or contains(concat(" ",normalize-space(@class)," ")," detail_con ")]'
+    body_xpath: *people_body
+    remove_xpaths:
+      - '//nav | //aside | //footer | //header | //h1 | //h2 | //h3 | //*[@role="navigation" or @id="news"]'
+      - '//*[contains(concat(" ",normalize-space(@class)," ")," sha_left ") or contains(concat(" ",normalize-space(@class)," ")," sha_right ") or contains(concat(" ",normalize-space(@class)," ")," focus_news ") or contains(concat(" ",normalize-space(@class)," ")," nav ")]'
+      - '//*[contains(concat(" ",normalize-space(@class)," ")," title ") or contains(concat(" ",normalize-space(@class)," ")," subtitle ") or contains(concat(" ",normalize-space(@class)," ")," intro_title ") or contains(concat(" ",normalize-space(@class)," ")," author ")]'
   - id: cyol_zgqnb_old
     source_id: cyol_zgqnb
     carrier: newspaper

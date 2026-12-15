@@ -14,6 +14,47 @@ WALL = re.compile(r"请输入验证码|安全验证|完成验证|请先登录|�
 FULL_TEXT_GATE = re.compile(r"开通会员阅读全文|付费阅读全文|购买后查看全文|请登录后查看全文|本文为付费内容|继续阅读请登录")
 
 
+BODY_XPATH = ('//*[@id="FontZoom" or @id="ozoom" or @id="articleContent" or '
+              'contains(concat(" ",normalize-space(@class)," ")," detail_con ")]')
+
+
+def has_news_body(root):
+    for node in root.xpath(BODY_XPATH + ' | //div[contains(concat(" ",normalize-space(@class)," ")," article ")]'):
+        text = "".join(node.xpath(".//text()[not(ancestor::script or ancestor::style or ancestor::form)]"))
+        text = re.sub(r"\s+", "", text)
+        # Quoted warnings in a report are not instructions to the reader.
+        if re.search(r"访问量过大|输入下方字符|人机验证|请完成验证|请输入验证码|安全验证", re.sub(r"“[^”]*”", "", text)):
+            continue
+        if (len(re.findall(r"\w", text)) >= 16
+                and not re.match(r"请输入验证码|校验验证码|请先登录|您尚未登录|加载中", text)):
+            return True
+    return False
+
+
+def verification_wall(root):
+    verification_title = any(re.fullmatch(r"\s*(?:校验验证码|请输入验证码|人机验证|安全验证)\s*", t)
+                             for t in root.xpath("//title/text()"))
+    if verification_title and root.xpath('//*[@id="FontZoom" and not(normalize-space())]'):
+        return True
+    news = has_news_body(root)
+    if news:
+        for form in root.xpath("//footer//form | //aside//form | //nav//form"):
+            if ("login" in (form.get("action", "") + form.get("id", "")).lower()
+                    or any(t.lower() == "password" for t in form.xpath(".//input/@type"))):
+                form.drop_tree()
+    if any(re.search("validatecode|captcha|verifycode", action, re.I) for action in root.xpath("//form/@action")):
+        return True
+    field = any(v.lower() in ("validatecode", "captcha", "verifycode")
+                for v in root.xpath("//input/@id | //input/@name"))
+    image = any(re.search("validatecodeservlet|captcha|verifycode", v, re.I) for v in root.xpath("//img/@src"))
+    if field and image:
+        return True
+    if news:
+        return False
+    return (field or image or verification_title
+            or any(re.sub("[_-]", "", v).lower() == "loginform" for v in root.xpath("//form/@id")))
+
+
 def classify_page(url: str, final_url: str, status_code: int | None, text: str) -> str:
     if status_code is None or status_code in (408, 418):
         return "transient_error"
@@ -43,6 +84,8 @@ def classify_page(url: str, final_url: str, status_code: int | None, text: str) 
         root = html.document_fromstring(re.sub(r"^\s*<\?xml[^>]*\?>", "", text))
     except (etree.ParserError, ValueError):
         return "js_shell"
+    if verification_wall(root):
+        return "captcha"
     scripted = root.xpath("//script|//*[@id='app' or @id='root' or @id='__next']")
     noaccess = any(re.fullmatch(r"\s*(?:window\.)?noaccess\s*\(\s*\)\s*;?\s*", script, re.I)
                    for script in root.xpath("//script/text() | //@onload"))

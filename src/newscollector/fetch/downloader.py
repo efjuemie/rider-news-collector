@@ -264,6 +264,7 @@ class AsyncDownloader:
                 continue
             result.fetch_status = {
                 "waiting_auth": TaskStatus.WAITING_AUTH,
+                "captcha": TaskStatus.WAITING_AUTH,
                 "article": TaskStatus.SUCCEEDED, "js_shell": TaskStatus.NEEDS_BROWSER,
                 "redirect": TaskStatus.UNAVAILABLE,
                 "home_redirect": TaskStatus.UNAVAILABLE, "not_found": TaskStatus.UNAVAILABLE,

@@ -73,7 +73,8 @@ def plan_audit_summary(repo, plan_id):
                 quality_counts=repo.quality_counts(plan_id),
                 attempts=[dict(row) for row in repo.db.execute(repo.scope + """, owners AS (
                     SELECT source_id,'index' AS stage,window_id AS ref_id FROM windows WHERE plan_id=?1
-                    UNION ALL SELECT source_id,'detail',index_pk FROM items
+                    UNION ALL SELECT DISTINCT w.source_id,'detail',h.index_pk FROM query_hits h
+                        JOIN windows w USING(window_id) WHERE w.plan_id=?1
                     UNION ALL SELECT source_id,'fetch',target_id FROM targets
                     UNION ALL SELECT t.source_id,'parse',snapshot_id FROM targets t JOIN snapshots USING(target_id)
                 ) SELECT t.source_id,t.stage,a.error_type,count(*) AS count FROM owners t

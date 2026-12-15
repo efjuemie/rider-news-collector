@@ -37,7 +37,7 @@ def _parse(cfg, adapter, row, decoded, url):
     elif isinstance(adapter, PeopleDailyAdapter) and urlsplit(identity_url).path == "/rmrb/pd.html":
         record = IndexRecordInput(row["provider_id"], row["title_raw"], detail_url=identity_url,
                                   publisher_raw=row["publisher_raw"], date_raw=row["date_raw"],
-                                  edition_raw=row["edition_raw"], carrier=row["carrier"])
+                                  edition_raw=row["edition_raw"], carrier=row["carrier"], summary_raw=row["summary_raw"])
         parsed = adapter.parse_article_html(decoded.text, url, record=record, index_url=row["detail_url"])
     else:
         parsed = adapter.parse_article_html(decoded.text, url, row["title_raw"])
@@ -85,6 +85,10 @@ def reparse(repo, cfg, plan_id=None, source=None):
                 try:
                     decoded = archive.read_decoded(row["raw_path"], row["encoding"])
                     parsed, carrier = _parse(cfg, adapter, repo.snapshot_identity(row), decoded, row["final_url"])
+                except AuthRequiredError:
+                    repo.mark_auth_snapshot(row["snapshot_id"], row["index_pk"])
+                    seen.add(key)
+                    continue
                 except (sqlite3.Error, MemoryError):
                     raise
                 except Exception as exc:
@@ -285,9 +289,10 @@ async def _index(repo, pid, source, adapter, stop, stats, delay, retries, search
                 repo.split_window(key, hits)
                 return True
         if source in ("workercn_grrb", "gmw_gmrb"):
-            page = replace(page, records=[replace(r, original_url=r.original_url or r.detail_url)
-                                          for r in page.records])
-        repo.commit_index_page(key, page)
+            invalid = getattr(page, "invalid_dates", ())
+            page = replace(page, records=[r if pos in invalid else replace(r, original_url=r.original_url or r.detail_url)
+                                          for pos, r in enumerate(page.records, 1)])
+        repo.commit_index_page(key, page, execution_id=retries.execution)
     except Exception as exc:
         retries.failure("index", key, exc, row["retry_count"], url=search_url)
     else:
@@ -312,6 +317,28 @@ async def _articles(repo, pid, source, adapter, execution, stop, limit, stats, d
     async def pool(stage, rows, size, process):
         # Reserve and claim synchronously on the event loop. Only the fixed workers are tasks.
         candidates = enumerate(rows)
+        paused = set()
+
+        def pause_details():
+            nonlocal candidates
+            endpoints = {url for name, url in retries.auth_endpoints if name == "detail"}
+            if not endpoints - paused:
+                return
+            paused.update(endpoints)
+            pending, blocked = [], []
+            for number, task in candidates:
+                if urlsplit(task["scoped_url"])[:3] in paused:
+                    blocked.append(task["index_pk"])
+                else:
+                    pending.append((number, task))
+            candidates = iter(pending)
+            if blocked:
+                repo.db.execute("""UPDATE index_records SET detail_status='waiting_auth',next_retry_at=NULL
+                    WHERE index_pk IN (SELECT value FROM json_each(?))
+                    AND detail_status IN ('pending','retry_wait','succeeded')""", (json.dumps(blocked),))
+
+        if stage == "detail" and retries.auth_endpoints:
+            pause_details()
 
         async def worker():
             try:
@@ -327,6 +354,8 @@ async def _articles(repo, pid, source, adapter, execution, stop, limit, stats, d
                         stats["articles"] -= 1
                         continue
                     consumed = await process(row, claimed[0], n)
+                    if stage == "detail" and retries.auth_endpoints:
+                        pause_details()
                     if not consumed:
                         stats["articles"] -= 1
             except Exception as exc:
@@ -357,7 +386,8 @@ async def _articles(repo, pid, source, adapter, execution, stop, limit, stats, d
                                     state="unavailable")
                     return False
             else:
-                if n and delay:
+                endpoint = ("detail", urlsplit(url)[:3])
+                if n and delay and endpoint not in retries.auth_endpoints:
                     await _wait(stop, asyncio.sleep, random.uniform(*delay))
                     if retries.fatal():
                         return False
@@ -365,7 +395,7 @@ async def _articles(repo, pid, source, adapter, execution, stop, limit, stats, d
                         repo.db.execute("UPDATE index_records SET detail_status=? WHERE index_pk=?",
                                         (row["detail_status"], key))
                         return False
-                if ("detail", urlsplit(url)[:3]) in retries.auth_endpoints:
+                if endpoint in retries.auth_endpoints:
                     repo.db.execute("UPDATE index_records SET detail_status='waiting_auth',next_retry_at=NULL "
                                     "WHERE index_pk=?", (key,))
                     return False
@@ -563,7 +593,8 @@ async def run_plan(repo, cfg, plan_id, *, sources=None, resume=False, stop_event
                                                cfg, archive, retries)
                         if more:
                             continue
-                    if stop.is_set():
+                    if stop.is_set() or (source == "people_daily" and any(
+                            stage == "detail" for stage, _ in retries.auth_endpoints)):
                         break
                     pages_left = ("index", None) not in retries.auth_endpoints and (
                         max_pages is None or counts["pages"] < max_pages)

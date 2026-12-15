@@ -1,0 +1,15 @@
+syntheticCallback({
+  "isBlock": false,
+  "page": {"totalCount":59,"numPerPage":10,"currentPage":6,"pageCount":6},
+  "result": {"total":"59","count":"59","list":[
+    {"title":"送餐员2019","url":"https://epaper.gmw.cn/gmrb/html/2019-05/30/content_2019.htm","master":"光明日报","pubtime":"2019-05-30 00:00:00"},
+    {"title":"送餐员2018","url":"https://epaper.gmw.cn/gmrb/html/2018-05/30/content_2018.htm","master":"光明日报","pubtime":"2018-05-30 00:00:00"},
+    {"title":"送餐员2016","url":"https://epaper.gmw.cn/gmrb/html/2016-05/30/content_2016.htm","master":"光明日报","pubtime":"2016-05-30 00:00:00"},
+    {"title":"送餐员2015","url":"https://epaper.gmw.cn/gmrb/html/2015-05/30/content_2015.htm","master":"光明日报","pubtime":"2015-05-30 00:00:00"},
+    {"title":"送餐员2013","url":"https://epaper.gmw.cn/gmrb/html/2013-05/30/content_2013.htm","master":"光明日报","pubtime":"2013-05-30 00:00:00"},
+    {"title":"送餐员2008","url":"https://epaper.gmw.cn/gmrb/html/2008-05/30/content_2008.htm","master":"光明日报","pubtime":"2008-05-30 00:00:00"},
+    {"title":"送餐员2006","url":"https://epaper.gmw.cn/gmrb/html/2006-05/30/content_2006.htm","master":"光明日报","pubtime":"2006-05-30 00:00:00"},
+    {"title":"送餐员1998","url":"https://epaper.gmw.cn/gmrb/html/1998-05/30/content_1998.htm","master":"光明日报","pubtime":"1998-05-30 00:00:00"},
+    {"title":"送餐员2003","url":"https://epaper.gmw.cn/gmrb/html/2003-05/30/content_2003.htm","master":"光明日报","pubtime":"2003-05-30- 00:00:00"}
+  ]}
+});
