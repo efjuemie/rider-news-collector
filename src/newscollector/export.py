@@ -17,18 +17,23 @@ def _parquet(path, cursor, fields):
     types = {key: pa.int64() for key in INTEGER_FIELDS}
     types.update({key: pa.list_(pa.string()) for key in LIST_FIELDS})
     schema = pa.schema([(key, types.get(key, pa.string())) for key in fields])
-    count = 0
+    count = unique_targets = 0
+    previous_article = None
     with pq.ParquetWriter(path, schema) as writer:
         while batch := cursor.fetchmany(1000):
             rows = [dict(row) for row in batch]
             for row in rows:
+                # Both article queries select one article per target and order by article_id.
+                if row.get("article_id") != previous_article:
+                    unique_targets += 1
+                    previous_article = row["article_id"]
                 if "detail_error" in row:
                     row["detail_error"] = safe_diagnostic(row["detail_error"])
                 for key in LIST_FIELDS.intersection(row):
                     row[key] = json.loads(row[key])
             writer.write_table(pa.Table.from_pylist(rows, schema=schema))
             count += len(batch)
-    return count
+    return count, unique_targets
 
 
 def export_plan(repo: Repository, name: str, out: Path, carrier=None) -> dict:
@@ -43,7 +48,9 @@ def export_plan(repo: Repository, name: str, out: Path, carrier=None) -> dict:
         parquet = key in ("articles", "index_records", "query_hits")
         schemas[key + (".parquet" if parquet else ".csv")] = fields
         if parquet:
-            counts[key] = _parquet(out / f"{key}.parquet", cursor, fields)
+            counts[key], targets = _parquet(out / f"{key}.parquet", cursor, fields)
+            if key == "articles":
+                unique_targets = targets
         else:
             with (out / f"{key}.csv").open("w", newline="", encoding="utf-8-sig") as file:
                 writer = csv.writer(file)
@@ -55,7 +62,7 @@ def export_plan(repo: Repository, name: str, out: Path, carrier=None) -> dict:
                     counts[key] += 1
     manifest = dict(plan=name, config_hash=plan["config_hash"], created_at=now(),
                     version=version("rider-news-collector"), search=json.loads(plan["config_json"])["search"],
-                    counts=counts, window_status=repo.window_stats(plan["plan_id"]),
+                    counts=counts, unique_targets=unique_targets, window_status=repo.window_stats(plan["plan_id"]),
                     quality_counts=repo.quality_counts(plan["plan_id"]))
     if "media_coverage" in counts:
         from .monitor import plan_status_summary
@@ -103,6 +110,7 @@ def _dictionary(out, schemas):
         failures="Open failures by indexed carrier, window failures under unknown",
         plan="Plan name", config_hash="SHA-256 of stored configuration", created_at="Export time UTC",
         version="Collector version", search="Original plan search settings", counts="Rows written by file stem",
+        unique_targets="Distinct accepted URL targets in articles.parquet after carrier filtering",
         window_status="Window counts by state", quality_counts="Active parser results by verdict, excluding superseded failures",
         carrier_filter="Applies only to articles",
         source_summary="Unfiltered source counts, earliest retry in UTC and verified targets updated in the last minute",
