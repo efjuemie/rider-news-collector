@@ -1,3 +1,4 @@
 source_id: people_daily
 search_url: https://data.people.com.cn/rmrb/s
 page_size: 50
+cdp_fetch_mode: browser

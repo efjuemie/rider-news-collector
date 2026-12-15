@@ -64,24 +64,29 @@ def plan_status_summary(repo, plan_id):
     stats = json.loads(last[2]) if last and last[2] else {}
     selected = [s for s in sources if s in stats]
     return dict(plan=name, status=status, plan_status=status, sources=sources, selected_sources=selected,
+                quality_counts=repo.quality_counts(plan_id),
                 selected_status=stats.get("selected_status"), execution_id=last[0] if last else None,
                 stop_reason=last[1] if last else None)
 
 
 def plan_audit_summary(repo, plan_id):
     return dict(plan_status_summary(repo, plan_id), window_status=repo.window_stats(plan_id),
-                quality_counts=repo.quality_counts(plan_id),
-                attempts=[dict(row) for row in repo.db.execute(repo.scope + """, owners AS (
+                attempts=[{k: row[k] for k in row.keys() if row[k] is not None}
+                          for row in repo.db.execute(repo.scope + """, owners AS (
                     SELECT source_id,'index' AS stage,window_id AS ref_id FROM windows WHERE plan_id=?1
                     UNION ALL SELECT DISTINCT w.source_id,'detail',h.index_pk FROM query_hits h
                         JOIN windows w USING(window_id) WHERE w.plan_id=?1
                     UNION ALL SELECT source_id,'fetch',target_id FROM targets
                     UNION ALL SELECT t.source_id,'parse',snapshot_id FROM targets t JOIN snapshots USING(target_id)
-                ) SELECT t.source_id,t.stage,a.error_type,count(*) AS count FROM owners t
+                ) SELECT t.source_id,t.stage,a.error_type,count(*) AS count,
+                    CASE WHEN t.source_id='people_daily' AND a.error_type='AuthRequiredError'
+                        AND substr(a.error_msg,1,instr(a.error_msg,':')-1) IN
+                            ('captcha_required','login_expired','access_denied','cdp_connect_failed')
+                        THEN substr(a.error_msg,1,instr(a.error_msg,':')-1) END AS auth_reason FROM owners t
                     JOIN attempts a ON a.ref_id=t.ref_id AND a.stage=t.stage
                     WHERE a.execution_id IN (
                         SELECT execution_id FROM executions WHERE plan_id=?1)
-                    GROUP BY t.source_id,t.stage,a.error_type""", (plan_id,))])
+                    GROUP BY t.source_id,t.stage,a.error_type,auth_reason""", (plan_id,))])
 
 
 def render(summary):

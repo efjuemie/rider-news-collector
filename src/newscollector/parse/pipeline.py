@@ -1,4 +1,6 @@
 import re
+import unicodedata
+from html import unescape
 from difflib import SequenceMatcher
 
 from lxml import etree, html
@@ -9,6 +11,32 @@ from .evidence import SUMMARY, clean_page, clean_source, metadata
 
 BRIEF = re.compile(r"简讯|快讯|短讯|简报|本报讯|新华社.{0,12}电")
 NAV = re.compile(r"网站地图|返回首页|上一页\s*下一页|首页[\s|>]+(?:新闻|国内|国际)|设为首页|加入收藏")
+
+
+def _title_key(value):
+    text = unicodedata.normalize("NFKC", unescape(value or "")).strip()
+    text = re.sub(r"\s+", "", text)
+    punctuation = r"[。!?;、‘’“”\"'….,:]"
+    return re.sub(rf"(?<!\d){punctuation}|{punctuation}(?!\d)", "", text)
+
+
+def _titles_match(result, index_title):
+    expected, main = _title_key(index_title), _title_key(result.title)
+    prefix = r"^【(?:一线|观察|快讯|评论|工会服务|娘家人暖心事|人文茶座|人民论坛|今日谈|民生观)】(?=.*\w.*\w)"
+    if bool(re.match(prefix, expected)) != bool(re.match(prefix, main)):
+        expected, main = re.sub(prefix, "", expected), re.sub(prefix, "", main)
+    if not expected or not main:
+        return False
+    if any(expected == intro + main + subtitle
+           for intro in ("", _title_key(result.intro_title))
+           for subtitle in ("", _title_key(result.subtitle))):
+        return True
+    # Numbered paper URLs can point to an adjacent story with similar wording.
+    if (result.source_id in ("workercn_grrb", "gmw_gmrb") or "【" in expected or "【" in main
+            or re.findall(r"\d+", expected) != re.findall(r"\d+", main)):
+        return False
+    return (result.title in index_title or index_title in result.title
+            or SequenceMatcher(None, result.title, index_title).ratio() >= 0.35)
 
 
 def _grade(result: ParseResult, index_title: str | None, headings: set[str]) -> tuple[int, int]:
@@ -30,9 +58,8 @@ def _grade(result: ParseResult, index_title: str | None, headings: set[str]) -> 
         return 0, 0
     if NAV.search(body):
         warnings.append("navigation")
-    if index_title and title and title not in index_title and index_title not in title:
-        if SequenceMatcher(None, title, index_title).ratio() < 0.35:
-            warnings.append("title_mismatch")
+    if index_title and (title or result.carrier == "newspaper") and not _titles_match(result, index_title):
+        warnings.append("title_mismatch")
     if len(body) < 80 and not BRIEF.search(title + (index_title or "") + body[:25]):
         warnings.append("too_short")
     if "navigation" in warnings or "title_mismatch" in warnings:
@@ -68,7 +95,7 @@ def parse_html(text: str, url: str, index_title: str | None = None,
             continue
         if candidate is None:
             continue
-        if "template_miss" in candidate.quality_warnings:
+        if {"template_miss", "image_only"}.intersection(candidate.quality_warnings):
             best = candidate
             break
         grade = _grade(candidate, index_title, headings)

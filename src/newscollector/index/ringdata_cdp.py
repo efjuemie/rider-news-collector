@@ -14,7 +14,7 @@ from playwright.async_api import Error, TimeoutError as PlaywrightTimeout, async
 
 from ..config import load_config
 from .base import IndexPageResult, IndexRecordInput
-from .importer import valid_url
+from .importer import safe_inspect_url, valid_url
 
 CDP = "http://127.0.0.1:9222"
 OUT = Path("data/diagnostics/ringdata_inspect.json")
@@ -30,8 +30,15 @@ AUTH_MESSAGE = re.compile(r"未登录|请先登录|登录.{0,4}(失效|过期)|u
 class AuthRequiredError(RuntimeError):
     status = "waiting_auth"
 
-    def __init__(self, message="waiting_auth 请在独立 Chrome 完成登录"):
+    def __init__(self, message="waiting_auth 请在独立 Chrome 完成登录", *,
+                 reason: str = "login_expired", status_code: int | None = None,
+                 inspect_url: str | None = None, article_title: str | None = None):
         super().__init__(message)
+        self.reason = reason
+        self.status_code = status_code
+        self.inspect_url = safe_inspect_url(inspect_url)
+        self.inspect_url_rejected = inspect_url is not None and self.inspect_url is None
+        self.article_title = article_title
 
 
 class PageDriftError(RuntimeError):

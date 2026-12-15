@@ -136,13 +136,25 @@ class CyolAdapter:
         if not decoded.text.strip():
             raise ValueError("Blank CYOL result")
         root = html.document_fromstring(decoded.text)
+        auth_path = r"(?:captcha|validate|verify|verification|login|sign[-_]?in|oauth|/sso|验证|登录)"
+        redirect = re.compile(
+            r"(?:location\s*(?:\.\s*href\s*=|=|\.\s*(?:assign|replace)\s*\()|window\.open\s*\()"
+            r"[^;]*" + auth_path, re.I | re.S)
+        if (any(redirect.search(script) for script in root.xpath("//script/text()"))
+                or any(meta.get("http-equiv", "").strip().lower() == "refresh"
+                       and re.search(auth_path, meta.get("content", ""), re.I) for meta in root.xpath("//meta"))):
+            raise ValueError("CYOL authentication redirect")
         for node in root.xpath("//script|//style|//noscript"):
             node.drop_tree()
         rows = root.xpath(ROWS)
         text = root.text_content()
         counts = re.findall(r"约有\s*(\d+)\s*项符合", text)
         ranges = re.findall(r"以下是第\s*(\d+)\s*[-–—~至]\s*(\d+)\s*项", text)
-        legacy = re.search(r"找不到和您的查询.*?相符", text, re.S)
+        legacy = re.findall(r"找不到和您的查询(.*?)相符", text, re.S)
+        for match in legacy:
+            term = match.strip().lstrip(":：").strip().strip("‘’“”'\"").strip()
+            if term and term != keyword:
+                raise ValueError("CYOL result keyword mismatch")
         if len(counts) > 1 or not (counts or legacy):
             raise ValueError("Missing or conflicting CYOL result count")
         total = int(counts[0]) if counts else 0
@@ -154,11 +166,16 @@ class CyolAdapter:
                 raise ValueError("CYOL result keyword mismatch")
             lists = root.xpath('//*[@id="result_list"]')
             modern = (len(lists) == 1 and "中青在线全文检索系统" in text and counts == ["0"]
-                      and ranges == [("0", "0")] and "没有找到相应的记录" in lists[0].text_content())
-            links = any(re.search(r"(?:^|/)(?:pc/content|pad/content|html)/", href.strip(), re.I)
+                      and ranges == [("0", "0")] and not lists[0].xpath(".//a[@href]"))
+            if modern:
+                labels = ["".join(row.text_content().split()) for row in lists[0].xpath(".//tr")]
+                modern = (len(labels) == 2 and any("约有0项符合" in label and "以下是第0-0项" in label
+                                                   and "没有找到相应的记录" not in label for label in labels)
+                          and "没有找到相应的记录" in labels)
+            links = any(re.search(r"(?:^|/)(?:(?:pc/content|pad/content|html)/|(?:content_|nw\.)[^/]+\.html?$)",
+                                  urlsplit(href.strip()).path, re.I)
                         for href in root.xpath("//a/@href"))
-            extra_rows = root.xpath('//*[@id="result_list"]//tr[not(contains(.,"没有找到相应的记录"))]')
-            if (rows or extra_rows or links or not (modern if lists else legacy) or verification_wall(root)
+            if (rows or links or not (modern if lists else legacy) or verification_wall(root)
                     or re.search("验证码|安全验证|人机验证|完成验证|captcha", text, re.I)
                     or root.xpath('//*[@id="captcha"]|//input[@type="password"]')):
                 raise ValueError("Unconfirmed empty CYOL result")

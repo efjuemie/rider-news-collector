@@ -1,5 +1,6 @@
 import asyncio
 import errno
+import hashlib
 import json
 import random
 import signal
@@ -13,12 +14,14 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .archive import HtmlArchive, archive_abort_check
+from .archive import HtmlArchive, archive_abort_check, decompress_http_body
 from .db.repository import now
 from .db.schema import as_utc, utc_stamp
+from .fetch.classifier import missing_article_prompt
 from .fetch.downloader import AsyncDownloader, Snapshot, utc_now
+from .fetch.encoding import decode_archived
 from .index.base import IndexRecordInput, PaginationDrift
-from .index.importer import safe_diagnostic, valid_url
+from .index.importer import has_credentials, safe_diagnostic, safe_inspect_url, valid_url
 from .index.newspapers import get_adapter
 from .index.newspapers.gmw import GmwAdapter
 from .index.newspapers.people_daily import PeopleDailyAdapter
@@ -68,6 +71,7 @@ def _parse(cfg, adapter, row, decoded, url):
 def reparse(repo, cfg, plan_id=None, source=None):
     archive = HtmlArchive(cfg.paths.html_dir)
     seen = set()
+    auth_pages = {}
     adapters = {"ringdata": None}
     plans = [plan_id] if plan_id is not None else [r[0] for r in repo.db.execute("SELECT plan_id FROM plans")]
     for pid in plans:
@@ -84,9 +88,15 @@ def reparse(repo, cfg, plan_id=None, source=None):
                 adapter = adapters[provenance]
                 try:
                     decoded = archive.read_decoded(row["raw_path"], row["encoding"])
-                    parsed, carrier = _parse(cfg, adapter, repo.snapshot_identity(row), decoded, row["final_url"])
+                    url = row["final_url"]
+                    if provenance == "workercn_grrb" and missing_article_prompt(decoded.text):
+                        repo.mark_not_found(row["snapshot_id"])
+                        seen.add(key)
+                        continue
+                    parsed, carrier = _parse(cfg, adapter, repo.snapshot_identity(row), decoded, url)
                 except AuthRequiredError:
-                    repo.mark_auth_snapshot(row["snapshot_id"], row["index_pk"])
+                    auth_pages.setdefault((row["target_id"], row["index_pk"]), []).append(
+                        (row["fetched_at"], row["snapshot_id"]))
                     seen.add(key)
                     continue
                 except (sqlite3.Error, MemoryError):
@@ -103,6 +113,9 @@ def reparse(repo, cfg, plan_id=None, source=None):
                 repo.commit_parse_result(row["snapshot_id"], parsed, source_id=provenance, carrier=carrier,
                                          index_pk=row["index_pk"])
                 seen.add(key)
+    for (_, index_pk), pages in auth_pages.items():
+        latest = max(pages)[1]
+        repo.mark_auth_snapshot(latest, index_pk, [sid for _, sid in pages if sid != latest])
     return len(seen)
 
 
@@ -121,6 +134,76 @@ def _storage_error(exc):
         exc.errno in (errno.ENOSPC, errno.EIO) or getattr(exc, "winerror", None) == 112)
 
 
+def _endpoint(url):
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    port = parts.port
+    if (scheme, port) in (("https", 443), ("http", 80)):
+        port = None
+    return scheme, (parts.hostname or "").lower(), port, parts.path or "/"
+
+
+def auth_commands(plan, config, cdp_url):
+    def quote(value):
+        return "'" + safe_diagnostic(str(value)).replace("'", "''") + "'"
+
+    common = f" --plan {quote(plan)} --source people_daily"
+    if config:
+        common += " --config " + quote(config)
+    browser = common
+    if cdp_url and not has_credentials(cdp_url):
+        try:
+            parts = urlsplit(cdp_url)
+            host, port = parts.hostname, parts.port
+        except ValueError:
+            host = None
+        if host and parts.scheme in ("http", "https", "ws", "wss"):
+            host = f"[{host}]" if ":" in host else host
+            authority = host if port is None else f"{host}:{port}"
+            if valid_url("http://" + authority):
+                browser += " --cdp-url " + quote(f"{parts.scheme}://{authority}")
+    prefix = "python -m newscollector "
+    retries = [prefix + "retry" + common + f" --stage {stage} --reason waiting_auth"
+               for stage in ("detail", "index")]
+    return dict(check_command=prefix + "auth-check" + browser,
+                resume_commands=[*retries, prefix + "resume" + browser])
+
+
+def auth_diagnostic(exc, stage, title, url, commands):
+    inspect = None if exc.inspect_url_rejected else safe_inspect_url(exc.inspect_url or url)
+    return dict(source="people_daily", stage=stage, auth_reason=exc.reason, status_code=exc.status_code,
+                article_title=safe_diagnostic(title or exc.article_title),
+                inspect_url=inspect,
+                detail=safe_diagnostic(str(exc))[:500], **commands)
+
+
+def _waiting_diagnostic(repo, pid, search_url, commands):
+    row = repo.db.execute(repo.tasks + """
+        SELECT t.stage,t.ref_id,coalesce(i.title_raw,w.keyword) AS title,
+            coalesce(i.scoped_url,u.original_url) AS url,a.error_msg,a.status_code
+        FROM tasks t
+        LEFT JOIN details i ON t.stage='detail' AND i.index_pk=t.ref_id
+        LEFT JOIN windows w ON t.stage='index' AND w.window_id=t.ref_id
+        LEFT JOIN url_targets u ON t.stage='fetch' AND u.target_id=t.ref_id
+        LEFT JOIN attempts a ON a.attempt_id=(SELECT max(attempt_id) FROM attempts
+            WHERE stage=t.stage AND ref_id=t.ref_id)
+        WHERE t.source_id='people_daily' AND t.status='waiting_auth'
+        ORDER BY CASE t.stage WHEN 'detail' THEN 0 WHEN 'index' THEN 1 ELSE 2 END,t.ref_id LIMIT 1""",
+        (pid,)).fetchone()
+    if row:
+        reason = (row["error_msg"] or "").partition(":")[0]
+        if reason not in ("captcha_required", "login_expired", "access_denied", "cdp_connect_failed"):
+            reason = "waiting_auth"
+        exc = AuthRequiredError("已有任务等待人工复核", reason=reason, status_code=row["status_code"])
+        url = search_url if row["stage"] == "index" else row["url"]
+        return auth_diagnostic(exc, row["stage"], row["title"], url, commands)
+
+
+def detail_record(row):
+    record = IndexRecordInput(**{f.name: row[f.name] for f in fields(IndexRecordInput) if f.name in row.keys()})
+    return replace(record, original_url=None, detail_url=row["scoped_url"])
+
+
 class _Retries:
     def __init__(self, repo, execution, config, downloader, blocks, fatal, mark_storage_error):
         self.repo = repo
@@ -131,7 +214,8 @@ class _Retries:
         self.fatal = fatal
         self.mark_storage_error = mark_storage_error
         self.auto = config.auto_enabled
-        self.auth_endpoints = {(stage, urlsplit(url)[:3] if url else None) for stage, url in blocks}
+        self.auth_commands = None
+        self.auth_endpoints = {(stage, _endpoint(url) if url else None) for stage, url in blocks}
 
     def ready(self, pid, source, stage):
         return self.repo.ready_tasks(pid, source, stage, self.auto, self.clock())
@@ -181,9 +265,12 @@ class _Retries:
         if state == "waiting_auth" and stage == "index":
             self.auth_endpoints.add(("index", None))
         elif state == "waiting_auth" and stage == "detail" and url:
-            self.auth_endpoints.add((stage, urlsplit(url)[:3]))
+            self.auth_endpoints.add((stage, _endpoint(url)))
         message = f"HTTP {code}" if code else str(exc)[:500] or type(exc).__name__
         message = type(exc).__name__ if isinstance(exc, httpx.RequestError) else safe_diagnostic(message)
+        if isinstance(exc, AuthRequiredError) and self.auth_commands and stage in ("index", "detail"):
+            code = exc.status_code
+            message = f"{exc.reason}: {safe_diagnostic(str(exc))[:500]}"
         with self.repo.transaction() as execute:
             self.repo.record_attempt(stage, key, self.execution, type(exc).__name__, message, code)
             if stage == "index":
@@ -294,10 +381,23 @@ async def _index(repo, pid, source, adapter, stop, stats, delay, retries, search
                                           for pos, r in enumerate(page.records, 1)])
         repo.commit_index_page(key, page, execution_id=retries.execution)
     except Exception as exc:
+        if isinstance(exc, AuthRequiredError) and retries.auth_commands:
+            stats["auth_diagnostic"] = auth_diagnostic(exc, "index", window.keyword, search_url, retries.auth_commands)
         retries.failure("index", key, exc, row["retry_count"], url=search_url)
     else:
         repo.db.execute("UPDATE windows SET status='pending' WHERE window_id=? AND status='running'", (key,))
     return True
+
+
+async def verify_detail_history(repo, cfg, adapter, record, row, result, snapshot=None):
+    digest = snapshot.raw_path.name.split(".")[0] if snapshot else hashlib.sha256(result.raw_bytes).hexdigest()
+    prior = repo.prior_detail_identity(record, row, digest)
+    if not prior:
+        return result.parse_result
+    decoded = snapshot.decoded if snapshot else decode_archived(
+        decompress_http_body(result.raw_bytes, result.content_encoding), None)
+    parsed, _ = await asyncio.to_thread(_parse, cfg, adapter, prior, decoded, prior["final_url"])
+    return parsed
 
 
 def _direct_snapshot(archive, result, fatal):
@@ -327,7 +427,7 @@ async def _articles(repo, pid, source, adapter, execution, stop, limit, stats, d
             paused.update(endpoints)
             pending, blocked = [], []
             for number, task in candidates:
-                if urlsplit(task["scoped_url"])[:3] in paused:
+                if _endpoint(task["scoped_url"]) in paused:
                     blocked.append(task["index_pk"])
                 else:
                     pending.append((number, task))
@@ -356,6 +456,8 @@ async def _articles(repo, pid, source, adapter, execution, stop, limit, stats, d
                     consumed = await process(row, claimed[0], n)
                     if stage == "detail" and retries.auth_endpoints:
                         pause_details()
+                        if "auth_diagnostic" in stats:
+                            return
                     if not consumed:
                         stats["articles"] -= 1
             except Exception as exc:
@@ -371,8 +473,7 @@ async def _articles(repo, pid, source, adapter, execution, stop, limit, stats, d
     async def detail(row, count, n):
         nonlocal resolved
         key = row["index_pk"]
-        record = IndexRecordInput(**{f.name: row[f.name] for f in fields(IndexRecordInput) if f.name in row.keys()})
-        record = replace(record, original_url=None, detail_url=row["scoped_url"])
+        record = detail_record(row)
         url = record.detail_url
         attempted = False
         try:
@@ -386,7 +487,7 @@ async def _articles(repo, pid, source, adapter, execution, stop, limit, stats, d
                                     state="unavailable")
                     return False
             else:
-                endpoint = ("detail", urlsplit(url)[:3])
+                endpoint = ("detail", _endpoint(url))
                 if n and delay and endpoint not in retries.auth_endpoints:
                     await _wait(stop, asyncio.sleep, random.uniform(*delay))
                     if retries.fatal():
@@ -419,10 +520,7 @@ async def _articles(repo, pid, source, adapter, execution, stop, limit, stats, d
                     parsed = result.parse_result or ParseResult("detail", "1", quality_warnings=["missing_parse"])
                     snapshot = await asyncio.to_thread(_direct_snapshot, archive, result, retries.fatal)
                     if snapshot and isinstance(adapter, PeopleDailyAdapter) and parsed.quality_status == "accepted":
-                        prior = repo.prior_detail_identity(record, row, snapshot)
-                        if prior:
-                            parsed, _ = await asyncio.to_thread(_parse, cfg, adapter, prior, snapshot.decoded,
-                                                                prior["final_url"])
+                        parsed = await verify_detail_history(repo, cfg, adapter, record, row, result, snapshot)
                     if not retries.fatal():
                         repo.commit_direct_detail(key, result.raw_bytes, result.content_encoding, result.status_code,
                                                   result.final_url, url, parsed, archive, source,
@@ -434,6 +532,9 @@ async def _articles(repo, pid, source, adapter, execution, stop, limit, stats, d
             resolved += 1
             return False
         except Exception as exc:
+            if isinstance(exc, AuthRequiredError) and retries.auth_commands:
+                stats["auth_diagnostic"] = auth_diagnostic(exc, "detail", record.title_raw, record.detail_url,
+                                                          retries.auth_commands)
             failure = None
             if isinstance(exc, httpx.HTTPStatusError) and not retries.fatal():
                 evidence = exc.response.extensions.get("detail_result")
@@ -468,7 +569,7 @@ async def _articles(repo, pid, source, adapter, execution, stop, limit, stats, d
 
     async def fetch(row, count, n):
         key, url = row["target_id"], row["original_url"]
-        endpoint = ("fetch", urlsplit(url)[:3])
+        endpoint = ("fetch", _endpoint(url))
         if endpoint in retries.auth_endpoints:
             repo.db.execute("UPDATE url_targets SET fetch_status='waiting_auth',next_retry_at=NULL WHERE target_id=?",
                             (key,))
@@ -496,7 +597,8 @@ async def _articles(repo, pid, source, adapter, execution, stop, limit, stats, d
         return bool(fetched.requests_sent)
 
     if not verify_only:
-        more = await pool("detail", retries.ready(pid, source, "detail"), cfg.scheduler.workers(source), detail)
+        workers = 1 if isinstance(adapter, PeopleDailyAdapter) else cfg.scheduler.workers(source)
+        more = await pool("detail", retries.ready(pid, source, "detail"), workers, detail)
     if stop.is_set():
         return
     # Resolutions reserve capacity only until the deduplicated fetch queue is ready.
@@ -516,7 +618,7 @@ async def _articles(repo, pid, source, adapter, execution, stop, limit, stats, d
 
 async def run_plan(repo, cfg, plan_id, *, sources=None, resume=False, stop_event=None,
                    max_pages=None, max_articles=None, cdp_url=None, adapter_factory=None,
-                   downloader_transport=None, clock=utc_now, sleep=asyncio.sleep):
+                   downloader_transport=None, clock=utc_now, sleep=asyncio.sleep, config_path=None):
     """Run under the caller's SingleInstanceLock, including recovery and execution audit."""
     selected = repo.plan_sources(plan_id, sources)
     if not selected or "ringdata" in selected:
@@ -570,6 +672,9 @@ async def run_plan(repo, cfg, plan_id, *, sources=None, resume=False, stop_event
             repo.enforce_retry_limit(plan_id, source, cfg.retry.max_auto_retries, cfg.retry.auto_enabled)
             blocks = repo.auth_blocks(plan_id, source)
             retries = _Retries(repo, execution, cfg.retry, downloader, blocks, lambda: storage_error, mark_storage_error)
+            if source == "people_daily":
+                name = repo.db.execute("SELECT name FROM plans WHERE plan_id=?", (plan_id,)).fetchone()[0]
+                retries.auth_commands = auth_commands(name, config_path, cdp_url)
             search_url = cfg.newspapers.get(source, {}).get("search_url")
             async with AsyncExitStack() as stack:
                 options = {"cdp_url": cdp_url} if source == "people_daily" else {}
@@ -585,7 +690,7 @@ async def run_plan(repo, cfg, plan_id, *, sources=None, resume=False, stop_event
                 elif hasattr(adapter, "aclose"):
                     stack.push_async_callback(adapter.aclose)
                 stack.enter_context(guard_storage(counts))
-                while not stop.is_set():
+                while not stop.is_set() and "auth_diagnostic" not in counts:
                     articles_left = max_articles is None or counts["articles"] < max_articles
                     if articles_left:
                         more = await _articles(repo, plan_id, source, adapter, execution, stop, max_articles, counts,
@@ -624,6 +729,10 @@ async def run_plan(repo, cfg, plan_id, *, sources=None, resume=False, stop_event
                             break
                         continue
                     await _wait(stop, sleep, delay)
+                if source == "people_daily" and blocks and "auth_diagnostic" not in counts:
+                    info = _waiting_diagnostic(repo, plan_id, search_url, retries.auth_commands)
+                    if info:
+                        counts["auth_diagnostic"] = info
                 if len(selected) > 1:
                     finished(source)
                     await published.wait()
@@ -668,7 +777,7 @@ async def run_plan(repo, cfg, plan_id, *, sources=None, resume=False, stop_event
         elif next_retry_at:
             status = reason = "retry_wait"
             name = repo.db.execute("SELECT name FROM plans WHERE plan_id=?", (plan_id,)).fetchone()[0]
-            resume_command = "python -m newscollector resume --plan '" + name.replace("'", "''") + "'"
+            resume_command = "python -m newscollector resume --plan '" + safe_diagnostic(name).replace("'", "''") + "'"
             if sources:
                 resume_command += "".join(f" --source {source}" for source in selected)
         else:
@@ -703,5 +812,6 @@ async def run_plan(repo, cfg, plan_id, *, sources=None, resume=False, stop_event
     return dict(execution_id=execution, status=status, selected_status=status,
                 plan_status="failed" if storage_error else plan_status,
                 stop_reason=reason, sources=stats, orphan_archives=orphans,
-                next_retry_at=next_retry_at, resume_command=resume_command)
+                next_retry_at=next_retry_at, resume_command=resume_command,
+                auth_diagnostics=[s["auth_diagnostic"] for s in stats.values() if "auth_diagnostic" in s])
 

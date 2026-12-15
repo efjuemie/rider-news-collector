@@ -4,7 +4,7 @@ import json
 import re
 from dataclasses import replace
 from html import unescape
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 from pathlib import Path
 
 from .base import IndexPageResult, IndexRecordInput
@@ -52,10 +52,21 @@ def ensure_window(repo, plan, window):
          window.end_exclusive.isoformat(), window.sort_order, window.source_id)).fetchone()[0]
 
 
+PEOPLE_PARAMS = frozenset("""
+    qs tr pageNo pageSize position type id articleId article_id docId doc_id contentId content_id newsId news_id
+""".split())
 AUTH_KEY = re.compile(
-    r"(?:(?:access|refresh|id|auth|csrf)?[_-]?token|ticket|(?:j|php)?session[_-]?id|"
-    r"auth(?:orization)?|cookie|password|secret|api[_-]?key)", re.I)
-AUTH_PARAM = re.compile(r"[?&#;]" + AUTH_KEY.pattern + r"\s*=", re.I)
+    r"(?:[\w.-]*(?:secret|token|session|ticket|cookie|password|passwd|credential|oauth|signature|"
+    r"auth[\w.-]*code|api[_-]?key|access[_-]?key)[\w.-]*|[\w.-]+[_-]key|"
+    r"(?:[\w.-]+[_-])?sig(?:[_-][\w.-]+)?|auth(?:orization)?)", re.I)
+
+
+def business_params(parts):
+    return not parts.fragment and ";" not in parts.query and all(
+        key in PEOPLE_PARAMS for key, _ in parse_qsl(parts.query, keep_blank_values=True))
+
+
+AUTH_PARAM = re.compile(r"[?&#;](?:key|" + AUTH_KEY.pattern + r")\s*=", re.I)
 AUTH_DIAGNOSTIC = re.compile(r"\b" + AUTH_KEY.pattern + r"""["']?\s*[:=]""", re.I)
 
 
@@ -72,7 +83,11 @@ def has_credentials(value):
     decoded = unquote(unescape(value))
     if AUTH_PARAM.search(decoded):
         return True
-    if "@" in value:
+    if "data.people.com.cn" in value.lower():
+        for url in re.findall(r"""(?:https?:)?//data\.people\.com\.cn\.?(?=[:/?#]|$)[^\s<>"']*""", value.replace("&amp;", "&"), re.I):
+            if not business_params(urlsplit(url)):
+                return True
+    if "@" in decoded:
         try:
             parts = urlsplit(value)
             if parts.username is not None or parts.password is not None:
@@ -83,6 +98,10 @@ def has_credentials(value):
     return False
 
 
+def safe_inspect_url(value):
+    return value if valid_url(value) and business_params(urlsplit(value)) else None
+
+
 def valid_url(value):
     if not isinstance(value, str) or has_credentials(value) or re.search(r'[\s\\\x00-\x1f"<>]', value):
         return False
@@ -91,6 +110,8 @@ def valid_url(value):
         if (parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None
                 or parts.password is not None
                 or parts.port == 0 or parts.netloc.endswith(":")):
+            return False
+        if parts.hostname.rstrip(".") == "data.people.com.cn" and not business_params(parts):
             return False
         host = parts.hostname.encode("idna").decode().rstrip(".")
         return ":" in host or (len(host) <= 253 and all(

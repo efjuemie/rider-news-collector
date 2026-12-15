@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import unicodedata
+from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from html import unescape
@@ -19,7 +20,7 @@ from ...fetch.classifier import BODY_XPATH, has_news_body, verification_wall
 from ...parse.base import ParseResult
 from ...parse.pipeline import parse_html
 from ..base import IndexRecordInput, PaginationDrift, validate_page_count
-from ..importer import AUTH_KEY, has_credentials
+from ..importer import AUTH_KEY, has_credentials, safe_inspect_url
 from ..planner import Window
 from ..ringdata_cdp import AuthRequiredError
 from .base import CarrierType, DetailResult, PageResult, ProbeResult, SourceCapabilities
@@ -121,8 +122,23 @@ def _executable(script):
 
 
 def _check_auth(root):
-    if verification_wall(root):
-        raise AuthRequiredError(VERIFICATION)
+    shell = "".join(root.xpath("//body//text()[not(ancestor::script or ancestor::style)]")).strip()
+    standalone = not has_news_body(root) and not root.find_class("sreach_li")
+    title = " ".join(root.xpath("//title/text()"))
+    challenge = verification_wall(root)
+    if standalone and challenge and (any(t.lower() == "password" for t in root.xpath("//form//input/@type"))
+                                   or any("login" in a.lower() for a in root.xpath("//form/@action"))):
+        # The shared classifier also treats a bare login_form ID as a verification signal.
+        markers = root.xpath("//form/@action | //input/@name | //input/@id | //img/@src")
+        challenge = bool(re.search(r"validatecode|captcha|verifycode|验证码|人机验证|安全验证",
+                                   " ".join([title, shell, *markers]), re.I))
+    if challenge or (standalone and title.strip() == "验证码") or (standalone and re.search(
+            r"校验验证码|请填写验证码|请输入验证码|人机验证|validateCodeServlet|/member/validateCode|captcha", title + shell, re.I)):
+        raise AuthRequiredError(VERIFICATION, reason="captcha_required")
+    denied = r"403\s*Forbidden|访问被拒绝|拒绝访问|无权访问|账号无法正常使用|账号受限|Access Denied"
+    if re.fullmatch(denied, title.strip(), re.I) or (
+            standalone and re.search(denied, shell, re.I)):
+        raise AuthRequiredError("Access denied", reason="access_denied")
     for field in root.xpath("//input[@name and @value]"):
         if (field.get("type", "").lower() == "hidden" and AUTH_KEY.fullmatch(field.get("name"))
                 and field.get("value").strip()):
@@ -145,8 +161,7 @@ def _check_auth(root):
     if re.search(r"\bdocument\s*\.\s*cookie\s*=(?!=)", script) or AUTH_SCRIPT.search(_executable(script)):
         raise AuthRequiredError()
 
-    if not has_news_body(root) and not root.find_class("sreach_li"):
-        shell = "".join(root.xpath("//body//text()[not(ancestor::script or ancestor::style)]")).strip()
+    if standalone:
         if re.search(r"未登录|请先登录|请登录后|登录已过期", shell) or shell in ("登录", "请登录"):
             raise AuthRequiredError()
         if root.xpath('//title[normalize-space(.)="登录" or contains(.,"用户登录") or contains(.,"未登录")]'):
@@ -362,7 +377,8 @@ def _publisher(item, url):
 class PeopleDailyAdapter:
     source_id = "people_daily"
 
-    def __init__(self, *, config=None, archive=None, transport=None, cdp_url=None, abort_check=None):
+    def __init__(self, *, config=None, archive=None, transport=None, cdp_url=None, abort_check=None,
+                 cdp_fetch_mode=None):
         cfg = config or load_config()
         self.settings = cfg.newspapers[self.source_id]
         self.templates = cfg.templates
@@ -370,6 +386,13 @@ class PeopleDailyAdapter:
         self.archive = archive
         self.transport = transport
         self.cdp_url = cdp_url
+        mode = self.settings.get("cdp_fetch_mode", "browser") if cdp_fetch_mode is None else cdp_fetch_mode
+        if mode not in ("browser", "cookies"):
+            raise ValueError("Expected browser or cookies for cdp_fetch_mode")
+        self.cdp_fetch_mode = mode if cdp_url and transport is None else "cookies"
+        self._stack = AsyncExitStack()
+        self._page = None
+        self._keep_page_open = False
         self.client = None
         self.cookie_generation = 0
         self.failed_generation = None
@@ -384,6 +407,12 @@ class PeopleDailyAdapter:
         await self.aclose()
 
     async def aclose(self):
+        if self._page is not None and not self._keep_page_open:
+            with suppress(Exception):
+                await self._page.close()
+        self._page = None
+        self._keep_page_open = False
+        await self._stack.aclose()
         if self.client is not None:
             await self.client.aclose()
             self.client = None
@@ -409,7 +438,7 @@ class PeopleDailyAdapter:
                 browser = await pw.chromium.connect_over_cdp(self.cdp_url)
                 cookies = await browser.contexts[0].cookies([self.settings["search_url"], ORIGIN + "/rmrb/pd.html"])
         except Exception:
-            raise AuthRequiredError() from None
+            raise AuthRequiredError("CDP connection failed", reason="cdp_connect_failed") from None
         jar = self.client.cookies.jar
         jar.clear()
         for c in cookies:
@@ -425,7 +454,7 @@ class PeopleDailyAdapter:
             self._check_abort()
             if self.cookie_generation == generation:
                 if self.failed_generation == generation:
-                    raise AuthRequiredError()
+                    raise AuthRequiredError("CDP connection failed", reason="cdp_connect_failed")
                 try:
                     await self._sync_cookies()
                 except AuthRequiredError:
@@ -433,12 +462,65 @@ class PeopleDailyAdapter:
                     raise
                 self.cookie_generation += 1
 
-    async def _get(self, url, *, params=None, probe=False):
+    @staticmethod
+    def _check_disconnect(exc):
+        if type(exc).__name__ == "TargetClosedError" or re.search(
+                r"TargetClosedError|\b(?:connection|browser|context|target|page)\s+"
+                r"(?:(?:has been|was|is)\s+)?(?:closed|disconnected)\b", str(exc), re.I):
+            raise AuthRequiredError("CDP connection failed", reason="cdp_connect_failed") from None
+
+    async def _navigate(self, url):
+        if self._page is None:
+            try:
+                pw = await self._stack.enter_async_context(async_playwright())
+                browser = await pw.chromium.connect_over_cdp(self.cdp_url)
+                self._page = await browser.contexts[0].new_page()
+            except Exception:
+                raise AuthRequiredError("CDP connection failed", reason="cdp_connect_failed") from None
+        try:
+            result = await self._page.goto(url, wait_until="domcontentloaded")
+            if result is None:
+                raise ValueError("Missing navigation response")
+            try:
+                raw = await result.body()
+            except Exception as exc:
+                self._check_disconnect(exc)
+                raw = None
+            dom = await self._page.content()
+            if not raw:
+                raw = dom.encode("utf-8")
+            final = self._page.url if isinstance(self._page.url, str) else result.url
+            response = httpx.Response(result.status, headers=result.headers, request=httpx.Request("GET", final))
+            return response, raw, "identity", dom
+        except AuthRequiredError:
+            raise
+        except Exception as exc:
+            self._check_disconnect(exc)
+            raise httpx.RequestError("Chrome navigation failed", request=httpx.Request("GET", url)) from None
+
+    async def _get(self, url, *, params=None, probe=False, single=False):
         self._check_abort()
-        if has_credentials(url):
-            raise AuthRequiredError()
+        for candidate in (url, self.settings["search_url"]):
+            if not safe_inspect_url(candidate):
+                raise AuthRequiredError(inspect_url=candidate)
         if urlsplit(url).hostname != "data.people.com.cn":
             raise ValueError("Unexpected People Daily host")
+        full_url = str(httpx.URL(url, params=params)) if params else url
+        if not safe_inspect_url(full_url):
+            raise AuthRequiredError(inspect_url=full_url)
+        try:
+            if self.cdp_fetch_mode == "browser":
+                return await self._checked(url, params, probe, *await self._navigate(full_url))
+            return await self._http_get(url, params, probe, single)
+        except AuthRequiredError as exc:
+            exc.inspect_url = full_url
+            if self._page is not None and exc.reason != "cdp_connect_failed":
+                self._keep_page_open = True
+                with suppress(Exception):
+                    await self._page.bring_to_front()
+            raise
+
+    async def _http_get(self, url, params, probe, single):
         if self.client is None:
             self.client = httpx.AsyncClient(transport=self.transport)
         if self.cdp_url and not self.cookie_generation:
@@ -447,7 +529,8 @@ class PeopleDailyAdapter:
         try:
             return await self._request(url, params, probe)
         except AuthRequiredError as exc:
-            if not self.cdp_url or str(exc) == VERIFICATION:
+            # Only the legacy probe supports a cookie refresh and replay.
+            if not probe or single or not self.cdp_url or exc.reason != "login_expired":
                 raise
             await self._refresh(generation)
             return await self._request(url, params, probe)
@@ -467,16 +550,42 @@ class PeopleDailyAdapter:
             else:
                 raw = b"".join([chunk async for chunk in response.aiter_raw()])
                 coding = response.headers.get("Content-Encoding", "identity")
+        return await self._checked(url, params, probe, response, raw, coding)
+
+    async def _checked(self, url, params, probe, response, raw, coding, dom=None):
         self._check_abort()
+        code = response.status_code
         location = response.headers.get("location", "")
-        if (response.status_code == 401 or has_credentials(location)
-                or re.search(r"login|sign[-_]?in|oauth|sso|token=|ticket=", location, re.I)):
-            raise AuthRequiredError()
-        if response.is_redirect:
-            response.raise_for_status()
-        data = decompress_http_body(raw, coding)
-        text = data.decode("utf-8-sig", errors="replace")
-        root = checked_document(text)
+        final = str(response.url)
+        transient = code in (408, 418, 429) or code >= 500
+        try:
+            redirect = location + " " + response.url.path
+            if re.search(r"validatecode|captcha", redirect, re.I):
+                raise AuthRequiredError(VERIFICATION, reason="captcha_required")
+            if code == 403:
+                raise AuthRequiredError("HTTP 403", reason="access_denied")
+            if has_credentials(final) or has_credentials(location):
+                raise AuthRequiredError()
+            if code == 401 or re.search(r"login|sign[-_]?in|oauth|sso|token=|ticket=", redirect, re.I):
+                raise AuthRequiredError("HTTP 401" if code == 401 else "Login redirect")
+            if response.is_redirect:
+                response.raise_for_status()
+            if dom is not None:
+                checked_document(dom)
+            try:
+                data = decompress_http_body(raw, coding)
+            except ValueError:
+                if response.is_error:
+                    response.raise_for_status()
+                raise
+            text = data.decode("utf-8-sig", errors="replace")
+            root = checked_document(text)
+        except AuthRequiredError as exc:
+            if transient:
+                raise httpx.HTTPStatusError("Temporary HTTP error", request=httpx.Request("GET", url),
+                                            response=response) from None
+            exc.status_code = code
+            raise
         if not probe and params is None and self.defer_detail_archive and response.is_error:
             response.extensions["detail_result"] = DetailResult(
                 url, None, raw, coding, response.status_code, str(response.url))
@@ -534,13 +643,13 @@ class PeopleDailyAdapter:
         )
         return replace(record, carrier=self.validate_carrier(record))
 
-    async def _search(self, keyword, window, state, *, probe=False):
+    async def _search(self, keyword, window, state, *, probe=False, single=False):
         number = state.get("page_no", 1)
         if number < 1:
             raise ValueError("Invalid page number")
         qs = json.dumps(build_qs(keyword, window), ensure_ascii=False, separators=(",", ":"))
         params = dict(type=1, qs=qs, tr="A", pageNo=number, pageSize=self.settings["page_size"])
-        root, *_ = await self._get(self.settings["search_url"], params=params, probe=probe)
+        root, *_ = await self._get(self.settings["search_url"], params=params, probe=probe, single=single)
         scripts = "\n".join(root.xpath("//script/text()"))
 
         def value(name):
@@ -573,6 +682,16 @@ class PeopleDailyAdapter:
 
     async def fetch_page(self, keyword: str, window: Window, page_state=None) -> PageResult:
         return await self._search(keyword, window, page_state or {})
+
+    async def check_access(self, target, page_no=1, *, index_url=None):
+        """Validate one page without archiving, refreshing cookies or advancing a cursor."""
+        if isinstance(target, Window):
+            await self._search(target.keyword, target, {"page_no": page_no}, probe=True, single=True)
+        else:
+            result = await self.resolve_detail(target, index_url=index_url, check_only=True)
+            if result.parse_result.quality_status != "accepted":
+                raise ValueError("Unconfirmed People Daily article")
+            return result
 
     def _parse(self, root, record, final_url=None, index_url=None):
         direct = urlsplit(record.detail_url).path == "/rmrb/pd.html"
@@ -649,13 +768,13 @@ class PeopleDailyAdapter:
         root = checked_document(html_text)
         return self._parse(root, record or IndexRecordInput("", index_title or "", detail_url=url), url, index_url)
 
-    async def resolve_detail(self, record: IndexRecordInput, *, index_url=None) -> DetailResult:
+    async def resolve_detail(self, record: IndexRecordInput, *, index_url=None, check_only=False) -> DetailResult:
         url = record.detail_url
         parts = urlsplit(url or "")
         if (parts.hostname != "data.people.com.cn" or parts.path != "/rmrb/pd.html"
                 or parts.scheme != "https" or self.validate_carrier(record) != "newspaper"):
             raise ValueError("Expected a People Daily database detail")
-        root, raw, coding, response = await self._get(url)
+        root, raw, coding, response = await self._get(url, probe=check_only, single=check_only)
         try:
             parsed = await asyncio.to_thread(self._parse, root, record, str(response.url), index_url)
         except (OSError, MemoryError):

@@ -180,7 +180,9 @@ async def test_wal_upgrade_twice(local, tmp_path):
                                 clock=lambda: datetime(2023, 1, 1, tzinfo=timezone.utc),
                                 downloader_transport=httpx.MockTransport(serve))
         assert calls == ["/2"] and result["status"] == "succeeded"
-        assert tuple(repo.db.execute("SELECT * FROM articles WHERE article_id=1").fetchone()) == original["articles"][0]
+        article = repo.db.execute("SELECT * FROM articles WHERE article_id=1").fetchone()
+        assert tuple(article) == (*original["articles"][0], "[]")
+        assert article["images_json"] == "[]"
         export_plan(repo, "p", tmp_path / "out", "newspaper")
         table = pq.read_table(tmp_path / "out/articles.parquet")
         assert table.shape == (2, 26) and table["source_id"].to_pylist() == [WORKER, WORKER]

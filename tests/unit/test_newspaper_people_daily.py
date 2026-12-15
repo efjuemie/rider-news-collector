@@ -181,7 +181,7 @@ async def test_auth(tmp_path, code, body):
     (401, b"unauthorized", AuthRequiredError),
     (200, sample("detail_noaccess"), AuthRequiredError),
     (403, sample("detail_noaccess"), AuthRequiredError),
-    (403, b"forbidden", httpx.HTTPStatusError),
+    (403, b"forbidden", AuthRequiredError),
     (200, b"\xffinvalid", UnicodeDecodeError),
     (503, b"\xffunavailable", httpx.HTTPStatusError),
 ])

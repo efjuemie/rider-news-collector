@@ -31,6 +31,18 @@ def has_news_body(root):
     return False
 
 
+def visible_control(node):
+    while node is not None:
+        if (node.tag in ("footer", "aside", "nav", "template", "noscript")
+                or node.get("id", "").lower() == "footer" or "footer" in node.classes
+                or "hidden" in node.attrib or node.get("type", "").lower() == "hidden"
+                or node.get("aria-hidden", "").lower() == "true"
+                or re.search(r"display\s*:\s*none|visibility\s*:\s*hidden", node.get("style", ""), re.I)):
+            return False
+        node = node.getparent()
+    return True
+
+
 def verification_wall(root):
     verification_title = any(re.fullmatch(r"\s*(?:校验验证码|请输入验证码|人机验证|安全验证)\s*", t)
                              for t in root.xpath("//title/text()"))
@@ -42,17 +54,42 @@ def verification_wall(root):
             if ("login" in (form.get("action", "") + form.get("id", "")).lower()
                     or any(t.lower() == "password" for t in form.xpath(".//input/@type"))):
                 form.drop_tree()
-    if any(re.search("validatecode|captcha|verifycode", action, re.I) for action in root.xpath("//form/@action")):
-        return True
-    field = any(v.lower() in ("validatecode", "captcha", "verifycode")
-                for v in root.xpath("//input/@id | //input/@name"))
-    image = any(re.search("validatecodeservlet|captcha|verifycode", v, re.I) for v in root.xpath("//img/@src"))
-    if field and image:
+    marker = re.compile(r"validatecode|captcha|verifycode", re.I)
+    field = image = button = False
+    for node in root.xpath("//form | //input | //img | //button"):
+        if not visible_control(node):
+            continue
+        if node.tag == "form" and marker.search(node.get("action", "")):
+            return True
+        if node.tag == "input" and node.get("type", "").lower() not in ("button", "submit", "image"):
+            field |= any(marker.fullmatch(node.get(key, "")) is not None for key in ("id", "name"))
+        elif node.tag == "img":
+            image |= any(marker.search(node.get(key, "")) is not None or "验证码" in node.get(key, "")
+                         for key in ("src", "id", "alt"))
+        elif node.tag in ("button", "input"):
+            button = True
+    if field and (image or button):
         return True
     if news:
         return False
+    prompt = "".join(root.xpath("//body//text()[not(ancestor::script or ancestor::style or ancestor::footer)]"))
+    prompt = re.sub(r"\s+", "", prompt)
+    if len(prompt) <= 120 and "完成安全验证" in prompt:
+        return True
     return (field or image or verification_title
             or any(re.sub("[_-]", "", v).lower() == "loginform" for v in root.xpath("//form/@id")))
+
+
+def missing_article_prompt(text, root=None):
+    if "不存在" not in text:
+        return False
+    if root is None:
+        root = html.document_fromstring(re.sub(r"^\s*<\?xml[^>]*\?>", "", text))
+        if verification_wall(root):
+            return False
+    content = "".join(root.xpath("//text()[not(ancestor::head)]")).strip()
+    return (re.fullmatch(r"(?:此|该)?(?:信息|文章)不存在[。！!]?", content) is not None
+            and not root.xpath(BODY_XPATH + " | //article | //*[@id='ccontent' or @class='ccontent']"))
 
 
 def classify_page(url: str, final_url: str, status_code: int | None, text: str) -> str:
@@ -105,7 +142,8 @@ def classify_page(url: str, final_url: str, status_code: int | None, text: str) 
         title = root.xpath("normalize-space(//title)")
         if RATE_PROMPT.fullmatch(prompt) or (RATE_PROMPT.fullmatch(title) and re.fullmatch(RETRY_HINT, prompt)):
             return "rate_limited"
-    wall = root.xpath("//*[@id='captcha' or contains(concat(@id,' ',@class),'paywall')]")
+    wall = root.xpath("//*[contains(concat(@id,' ',@class),'paywall')]") or any(
+        visible_control(node) for node in root.xpath("//*[@id='captcha']"))
     login = root.xpath("""//input[@type='password']|//*[contains(concat(@id,' ',@class),'login-box')]|
         //form[contains(@action,'login') or contains(.,'登录') or contains(.,'付费')]""")
     prose = "".join(root.xpath("""//text()[not(ancestor::head or ancestor::form or ancestor::header
@@ -114,6 +152,8 @@ def classify_page(url: str, final_url: str, status_code: int | None, text: str) 
         r"^(?:请|需先|您需|本文需|登录|扫码|订阅|付费|会员|安全验证|完成验证|captcha|paywall)", prompt, re.I)
     if wall or (len(re.sub(r"\s+", "", prose)) < 120 and (login or FULL_TEXT_GATE.search(prompt) or short_prompt)):
         return "blocked_or_paywall"
+    if missing_article_prompt(text, root):
+        return "not_found"
     if status_code >= 400 or re.search(r"页面不存在|文章已删除|^404$|404\s*(?:not found|错误|页面)", visible[:120], re.I):
         return "not_found"
     if not content or (scripted and len(content) < 30 and

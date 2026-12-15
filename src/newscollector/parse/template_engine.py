@@ -39,6 +39,9 @@ def extract(text: str, url: str, templates: list[dict]) -> ParseResult | None:
                              section=meta["section"], edition=meta["edition"],
                              intro_title=_field(root, tpl.get("intro_title_xpath")),
                              source_id=tpl.get("source_id"), carrier=tpl.get("carrier"))
+        posters = []
+        if result.source_id == "workercn_grrb" and result.title and result.source_raw and result.published_at_raw:
+            posters = root.xpath('//div[@id="imgs"]//img[normalize-space(@src)]/@src')
         for xpath in tpl.get("remove_xpaths", []):
             for node in root.xpath(xpath):
                 node.drop_tree()
@@ -71,6 +74,11 @@ def extract(text: str, url: str, templates: list[dict]) -> ParseResult | None:
         result.set_body("\n".join(blocks))
         result.body_html = "\n".join(markup)
         if result.body_text:
+            return result
+        if posters and root.xpath('//div[@id="ccontent"]'):
+            result.images.extend({"url": src, "caption": None} for src in posters)
+            result.quality_status = "needs_review"
+            result.quality_warnings.append("image_only")
             return result
         missed = result
     if missed is not None:

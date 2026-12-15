@@ -15,7 +15,7 @@ from newscollector.archive import HtmlArchive
 from newscollector.db.schema import migrate
 from newscollector.export import export_plan
 from newscollector.fetch.classifier import classify_page
-from newscollector.fetch.downloader import Snapshot
+from newscollector.fetch.downloader import AsyncDownloader, FetchResult, Snapshot
 from newscollector.index.base import IndexPageResult, IndexRecordInput, PaginationDrift
 from newscollector.index.newspapers import get_adapter, gmw
 from newscollector.index.newspapers.people_daily import checked_document
@@ -133,6 +133,10 @@ async def test_recovery(repo, local, tmp_path, wall):
     historical(repo, local, WALL if wall else ARTICLE)
     assert runner.reparse(repo, local, 1, PEOPLE) == 1
     if wall:
+        assert repo.db.execute("SELECT count(*) FROM articles").fetchone()[0] == 0
+        assert repo.quality_counts(1) == {}
+        assert not repo.snapshots_for_parse(1, PEOPLE, pending=True).fetchall()
+        assert runner.reparse(repo, local, 1, PEOPLE) == 1
         assert states(repo) == ("waiting_auth",) * 4 + ("AuthRequiredError", "AuthRequiredError", None, 1)
         assert repo.retry(1, [PEOPLE], "detail", "waiting_auth") == 1
         assert (await collect(repo, local, ARTICLE, True))["status"] == "succeeded"
@@ -140,6 +144,8 @@ async def test_recovery(repo, local, tmp_path, wall):
         repo.mark_auth_snapshot(1, 1)
         assert states(repo) == before
         assert runner.reparse(repo, local, 1, PEOPLE) == 2
+        assert repo.db.execute("SELECT parse_status FROM snapshots WHERE snapshot_id=1").fetchone()[0] == "unavailable"
+    assert repo.quality_counts(1) == {"accepted": 1}
     assert states(repo) == ("succeeded",) * 3 + ("accepted", None, None, None, 2 if wall else 1)
     for summary in (plan_status_summary, plan_audit_summary):
         metrics = summary(repo, 1)["sources"][PEOPLE]
@@ -241,10 +247,16 @@ async def cyol(local, window, body):
 CYOL = replace(WINDOW, keyword="外卖师傅", source_id="cyol_zgqnb")
 
 
+@pytest.mark.parametrize("term", ["外卖师傅", " ‘外卖师傅’ "])
+async def test_legacy_exact_keyword(local, term):
+    page = await cyol(local, CYOL, f"找不到和您的查询{term}相符的报道")
+    assert page.empty_confirmed
+
+
 async def test_zero(repo, local):
     repo.create_plan("c", local, [CYOL])
     page = await cyol(local, CYOL, ZERO)
-    assert page.empty_confirmed and page.is_last and not page.records
+    assert page.empty_confirmed and page.is_last and page.reported_hits == 0 and not page.records
     repo.commit_index_page(1, page)
     assert repo.window_stats(1) == {"succeeded": 1}
 
@@ -261,6 +273,11 @@ async def test_zero_keyword_repeated_markup(local):
 
 
 @pytest.mark.parametrize("body", [ZERO.replace("外卖师傅", "气候变化"),
+                                  ZERO.replace("<b>", '<a href="story"><b>').replace("</b>", "</b></a>"),
+                                  ZERO.replace("<tr>", '<tr><td><a href="#">没有找到相应的记录</a></td></tr><tr>'),
+                                  ZERO.replace("<tr>", "<tr></tr><tr>"),
+                                  ZERO.replace('bgcolor="#CCCCCC"', 'class="TableBody2"'),
+                                  ZERO.replace("以下是第 0-0 项", "</td></tr><tr><td>以下是第 0-0 项"),
                                   *[ZERO + f'<a href="{path}/202601/01/a.html">文章</a>'
                                     for path in ("pc/content", "pad/content", "html")],
                                   "", "<html></html>", WALL + ZERO, ZERO.replace("没有找到相应的记录", ""),
@@ -312,6 +329,7 @@ async def test_split_publisher(repo, local, tmp_path, label):
                                   *[f'<title>{title}</title><div id="FontZoom"> </div>'
                                     '<div class="article">检测到您的访问异常，请完成验证后继续访问。</div>'
                                     for title in ("校验验证码", "安全验证")],
+                                  "请完成安全验证后继续访问", "<p>完成安全验证</p>",
                                   PLACEHOLDER, '<title>请输入验证码</title><div id="FontZoom"></div>',
                                   PLACEHOLDER.split("</title>")[1],
                                   *[f'<form action="/{name}"></form>' + ARTICLE
@@ -334,6 +352,9 @@ async def test_wall_priority(repo, local, body):
                                   *[ARTICLE + f'<{tag}><form action="/login"><input type="password">登录</form></{tag}>'
                                     for tag in ("footer", "aside", "nav")],
                                   ARTICLE + '<footer><form id="login_form"></form></footer>',
+                                  ARTICLE + '<footer><form action="/captcha"><input name="captcha"></form></footer>',
+                                  ARTICLE + '<div style="display: none"><input name="captcha"><img src="/captcha"></div>',
+                                  ARTICLE + '<input type="hidden" name="captcha"><img src="/captcha">',
                                   ARTICLE.replace("别把验证码告诉别人", "请先登录后再输入验证码")])
 def test_news_context(container, body):
     body = body.replace('id="ozoom"', container)
@@ -635,3 +656,213 @@ async def test_gmw_duplicate_date_replay(repo, local, bad_first):
     assert list(repo.db.iterdump()) == before
     assert dict(repo.export_queries(1))["articles"].fetchall() == articles
     assert len(dict(repo.export_queries(1))["index_records"].fetchall()) == 1
+
+
+def test_quality_excludes_replaced_failure(repo, local):
+    repo.create_plan("p", local, [replace(WINDOW, source_id=PEOPLE)])
+    repo.commit_index_page(1, IndexPageResult(1, [RECORD], True))
+    historical(repo, local, ARTICLE)
+    assert repo.quality_counts(1) == {"needs_review": 1}
+    good = ParseResult("template", "2", body_text="有效正文", quality_status="accepted")
+    repo.commit_parse_result(1, good, index_pk=1)
+    assert repo.db.execute("SELECT count(*) FROM articles").fetchone()[0] == 2
+    assert plan_status_summary(repo, 1)["quality_counts"] == {"accepted": 1}
+
+
+@pytest.mark.parametrize("status,body", [("accepted", ""), ("needs_review", "原文")])
+def test_auth_preserves_evidence(repo, local, status, body):
+    repo.create_plan("p", local, [replace(WINDOW, source_id=PEOPLE)])
+    repo.commit_index_page(1, IndexPageResult(1, [RECORD], True))
+    historical(repo, local, WALL)
+    repo.db.execute("UPDATE articles SET quality_status=?,content_raw=?", (status, body))
+    attempts = list(repo.db.execute("SELECT * FROM attempts"))
+    runner.reparse(repo, local, 1, PEOPLE)
+    assert tuple(repo.db.execute("SELECT quality_status,content_raw FROM articles").fetchone()) == (status, body)
+    assert list(repo.db.execute("SELECT * FROM attempts")) == attempts
+    assert repo.quality_counts(1) == {}
+
+
+@pytest.mark.parametrize("index,title,accepted", [
+    ("【一线】 Ａ，Ｂ！", "A B", True),
+    ("街巷观察ＡＢ听一名外卖骑手讲述", "ＡＢ", True),
+    ("&#65;&#66;", "ＡＢ", True),
+    ("【娘家人暖心事】这次集体协商，谈到外卖员“心坎”上", "为救人，他从落差10多米的桥上跳入钱塘江……", False),
+    ("奋斗，新时代青春的底色", "习近平向东帝汶当选总统奥尔塔致贺电", False),
+    ("【工会服务】工会服务阵地建设", "【工会服务】工会服务项目转型", False),
+])
+def test_title_variants(local, index, title, accepted):
+    text = sample("workercn_article_2026.html").replace("驿站里的对话", title)
+    parsed = get_adapter("workercn_grrb", config=local).parse_article_html(text, WORKER_URL, index)
+    assert parsed.title == title and "Ａ区（１号门）" in parsed.body_text
+    assert parsed.quality_status == ("accepted" if accepted else "needs_review")
+    assert ("title_mismatch" in parsed.quality_warnings) != accepted
+
+
+WORKER_URL = "https://www.workercn.cn/papers/grrb/2026/11/30/5/news-1.html"
+POSTER = """<!-- synthetic --><div id="ctitle">防护指南</div><div id="lai">《工人日报》（2026年11月30日 05版）</div>
+<div id="ccontent"></div><div id="imgs"><img src="/poster.jpg"></div>"""
+
+
+@pytest.mark.parametrize("text", ["此信息不存在\n", "信息不存在", "<p>文章不存在。</p>"])
+def test_missing_prompt(text):
+    assert classify_page(WORKER_URL, WORKER_URL, 200, text) == "not_found"
+    assert classify_page(WORKER_URL, WORKER_URL, 200, f'<div id="ccontent">{text}</div>') == "article"
+
+
+async def test_missing_no_retry(local):
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, text="此信息不存在\n"))
+    async with AsyncDownloader(local.fetch, HtmlArchive(local.paths.html_dir), transport) as downloader:
+        result = await downloader.download(WORKER_URL)
+    assert (result.page_class, result.fetch_status, result.requests_sent) == ("not_found", "unavailable", 1)
+    assert result.next_retry_at is None
+
+
+@pytest.mark.parametrize("change", ["imgs", "ccontent", "lai", "ctitle", "/poster.jpg"])
+def test_incomplete_poster(local, change):
+    text = POSTER.replace(change, "")
+    parsed = get_adapter("workercn_grrb", config=local).parse_article_html(text, WORKER_URL, "防护指南")
+    assert "image_only" not in parsed.quality_warnings and parsed.quality_status != "accepted"
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_worker_history(repo, local, tmp_path, missing):
+    source = "workercn_grrb"
+    repo.create_plan("w", local, [replace(WINDOW, source_id=source)])
+    item = IndexRecordInput("grrb-20261130-5-0", "防护指南", original_url=WORKER_URL, carrier="newspaper")
+    repo.commit_index_page(1, IndexPageResult(1, [item], True))
+    archive = HtmlArchive(local.paths.html_dir)
+    path = archive.write_bytes(("此信息不存在\n" if missing else POSTER).encode())
+    snap = Snapshot(path, archive.read_decoded(path), 200, WORKER_URL, "article", False)
+    repo.commit_fetch_result(1, FetchResult("succeeded", 1, [snap]))
+    repo.commit_parse_result(1, ParseResult("template", "1", quality_status="needs_review",
+                                           quality_warnings=["template_miss"]), source_id=source, index_pk=1)
+    assert runner.reparse(repo, local, 1, source) == 1
+    if missing:
+        assert states(repo)[1:4] == ("unavailable",) * 3
+        assert repo.quality_counts(1) == {}
+        assert not repo.snapshots_for_parse(1, source, pending=True).fetchall()
+    else:
+        row = repo.db.execute("SELECT * FROM articles").fetchone()
+        assert (row["quality_status"], row["title"], row["content_raw"]) == ("needs_review", "防护指南", "")
+        assert json.loads(row["warnings_json"]) == ["image_only"]
+        assert json.loads(row["images_json"]) == [{"url": "/poster.jpg", "caption": None}]
+    export_plan(repo, "w", tmp_path)
+    assert pq.read_table(tmp_path / "articles.parquet").num_rows == 0
+
+
+@pytest.mark.parametrize("source", ["workercn_grrb", "gmw_gmrb"])
+@pytest.mark.parametrize("index,title", [*[("开放1" + sep + "2号门", "开放12号门")
+                                           for sep in ("、", ".", ",", "，", "/", "-")],
+                                         ("【暂停运营】地铁一号线", "地铁一号线"),
+                                         ("【一线】甲", "甲"), ("工资增长1.5%", "工资增长15%"), ("增长15%", "增长15"),
+                                         ("【北京】骑手之家", "【上海】骑手之家"), ("骑手之家", "")])
+def test_wrong_paper_title(local, source, index, title):
+    if source == "gmw_gmrb":
+        url = "https://epaper.gmw.cn/gmrb/html/content/202612/13/content_32789.html"
+        text = sample("gmw_article_2026_new.html").replace("法治活水润陇原", title)
+    else:
+        url = WORKER_URL
+        text = sample("workercn_article_2026.html").replace("驿站里的对话", title)
+    parsed = get_adapter(source, config=local).parse_article_html(text, url, index)
+    assert parsed.quality_status == "needs_review" and "title_mismatch" in parsed.quality_warnings
+
+
+@pytest.mark.parametrize("body", [
+    ZERO + '<script>location\n.href =\n "/captcha"</script>',
+    ZERO + '<meta http-equiv="Refresh" content="0; URL=/login">',
+    ZERO + '<meta http-equiv="refresh" content="1;url=/verify">',
+    "找不到和您的查询气候变化相符的报道",
+    ZERO + '<script>location.href="/captcha"</script>',
+    ZERO + '<script>window.location.replace("/login")</script>',
+    ZERO + '<a href="content_12345.html">稿件</a>',
+    ZERO + '<a href="nw.D110000zgqnb_2020.htm">稿件</a>',
+    ZERO.replace("没有找到相应的记录", "没有找到相应的记录 另有 1 条结果"),
+    "找不到和您的查询‘气候变化’相符的报道", "找不到和您的查询“气候变化”相符的报道",
+])
+async def test_zero_conflicting_evidence(local, body):
+    with pytest.raises(ValueError):
+        await cyol(local, CYOL, body)
+
+
+@pytest.fixture
+def history(repo, local):
+    repo.create_plan("p", local, [replace(WINDOW, source_id=PEOPLE)])
+    repo.commit_index_page(1, IndexPageResult(1, [RECORD], True))
+    historical(repo, local, WALL)
+
+
+def test_empty_replacement_keeps_body(repo, local, history):
+    repo.db.execute("UPDATE articles SET content_raw='历史原文'")
+    before = repo.db.execute("SELECT * FROM articles").fetchone()
+    runner.reparse(repo, local, 1, PEOPLE)
+    historical(repo, local, "<p>synthetic</p>")
+    assert repo.db.execute("SELECT * FROM articles").fetchone() == before
+    assert states(repo)[2:4] == ("needs_review", "needs_review") and states(repo)[-1] == 2
+    assert repo.db.execute("SELECT 1 FROM attempts WHERE stage='parse' AND ref_id=2").fetchone()
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_quality_unresolved(repo, local, same):
+    repo.create_plan("p", local, [replace(WINDOW, source_id=PEOPLE)])
+    repo.commit_index_page(1, IndexPageResult(1, [RECORD], True))
+    historical(repo, local, ARTICLE)
+    repo.commit_parse_result(1, ParseResult("template", "2", body_text="有效正文", quality_status="accepted"), index_pk=1)
+    if same:
+        repo.commit_parse_result(1, ParseResult("template", "2", quality_status="needs_review"), index_pk=1)
+        assert not dict(repo.export_queries(1))["articles"].fetchall()
+        assert "accepted" not in repo.quality_counts(1)
+        assert repo.quality_counts(1)["needs_review"] >= 1
+    else:
+        historical(repo, local, "<p>synthetic</p>")
+        assert repo.quality_counts(1) == {"accepted": 1, "needs_review": 1}
+
+
+def test_public_auth_preserved(repo, history):
+    repo.db.execute("UPDATE url_targets SET canonical_url='https://paper.people.com.cn/public'")
+    before = list(repo.db.iterdump())
+    repo.mark_auth_snapshot(1, 1)
+    assert list(repo.db.iterdump()) == before
+
+
+def test_multiple_auth_stable(repo, local, history):
+    historical(repo, local, WALL + "<!-- synthetic 2 -->")
+    for _ in range(2):
+        runner.reparse(repo, local, 1, PEOPLE)
+        assert [r[0] for r in repo.db.execute("SELECT parse_status FROM snapshots ORDER BY snapshot_id")] == [
+            "unavailable", "waiting_auth"]
+        assert states(repo)[-1] == 2
+
+
+def test_latest_wall_by_fetch_time(repo, local, history):
+    historical(repo, local, WALL + "<!-- synthetic 2 -->")
+    repo.db.execute("UPDATE snapshots SET fetched_at='2099-01-01' WHERE snapshot_id=1")
+    for _ in range(2):
+        runner.reparse(repo, local, 1, PEOPLE)
+        assert states(repo)[-1] == 1
+        assert repo.db.execute("SELECT parse_status FROM snapshots WHERE snapshot_id=2").fetchone()[0] == "unavailable"
+
+
+def test_shared_refetched_failure(repo, local):
+    url = "https://news.test/shared"
+    a, b = [IndexRecordInput(k, k, original_url=url) for k in ("a", "b")]
+    for number, records in enumerate(([a, b], [a]), 1):
+        repo.create_plan(str(number), local, [replace(WINDOW, source_id="ringdata")])
+        repo.commit_index_page(number, IndexPageResult(1, records, True))
+    archive = HtmlArchive(local.paths.html_dir)
+    for key, status in [(2, "needs_review"), (1, "accepted"), (2, "needs_review")]:
+        path = archive.write_bytes(f"<p>synthetic {key}</p>".encode())
+        snap = Snapshot(path, archive.read_decoded(path), 200, url, "article", False)
+        sid = repo.commit_fetch_result(1, FetchResult("succeeded", 1, [snap]))
+        repo.commit_parse_result(sid, ParseResult("test", str(key), body_text="正文", quality_status=status),
+                                 index_pk=key)
+    assert repo.quality_counts(1) == {"accepted": 1, "needs_review": 1}
+    assert repo.quality_counts(2) == {"accepted": 1}
+
+
+def test_quality_protected_same_key(repo, local):
+    repo.create_plan("p", local, [replace(WINDOW, source_id=PEOPLE)])
+    repo.commit_index_page(1, IndexPageResult(1, [RECORD], True))
+    historical(repo, local, ARTICLE)
+    repo.commit_parse_result(1, ParseResult("template", "1", body_text="正文", quality_status="accepted"), index_pk=1)
+    historical(repo, local, "<p>synthetic</p>")
+    assert repo.quality_counts(1) == {"accepted": 1, "needs_review": 1}

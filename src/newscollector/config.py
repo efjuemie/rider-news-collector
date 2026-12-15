@@ -6,6 +6,19 @@ from pathlib import Path
 
 import yaml
 
+from .index.importer import has_credentials
+
+
+def validate_config_urls(value, key=""):
+    if isinstance(value, dict):
+        for name, item in value.items():
+            validate_config_urls(item, str(name).lower())
+    elif isinstance(value, list):
+        for item in value:
+            validate_config_urls(item, key)
+    elif isinstance(value, str) and ("://" in value or key.endswith("url")) and has_credentials(value):
+        raise ValueError("Sensitive URL in configuration")
+
 
 @dataclass(frozen=True)
 class Search:
@@ -139,6 +152,7 @@ def load_config(path: Path = Path("config/default.yaml")) -> Config:
     for file in sorted(path.with_name("newspapers").glob("*.yaml")):
         settings = yaml.safe_load(file.read_text("utf-8"))
         raw.setdefault("newspapers", {})[settings["source_id"]] = settings
+    validate_config_urls(raw)
     for key in ("start_date", "end_date"):
         raw["search"][key] = date.fromisoformat(str(raw["search"][key]))
     search = Search(**raw["search"])

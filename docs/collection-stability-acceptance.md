@@ -2,9 +2,35 @@
 
 2026-12-15 · Windows PowerShell · Python 3.11.16 · 基线 `6b63ca4`
 
-**生产修复离线验收通过。最终全量测试 967 项通过，0 失败，耗时 96.96 秒。** 唯一警告为 urllib3 提示未安装可选 SOCKS 依赖 PySocks。本次未验证 SOCKS 代理。
+**七项边界修复离线验收通过。全量测试 1,166 项通过，0 失败，耗时 108.51 秒。** 唯一警告为 urllib3 提示未安装可选 SOCKS 依赖 PySocks。本次未验证 SOCKS 代理。
 
-按任务书 §0.1、§7.1，AI 在开发期没有发起真实外网采集，没有登录或操作用户 Chrome，没有访问真实四报历史页面，也没有对用户正式库运行迁移或采集。本文的结果来自本地模拟响应、合成样本、可控时钟和临时 WAL 数据库。文末真实历史验证、受限页权限复核及正式采集均待用户本人执行。
+本轮使用临时 SQLite、合成页面、模拟 HTTP 与 Chrome，未访问正式库或外网。内存库核验确认 11 张表及 articles 三列唯一键保持不变，临时导出测试确认 articles.parquet 为 26 列。AGENTS.md、config/default.yaml 和 config/keywords.yaml 的 SHA-256 与本轮开始时一致。两份配置已有的本地差异（H6）未纳入修复。
+
+下方历史样本和临时副本数据来自上一轮核查，本轮未复核这些数量。模拟补采不代表真实站点已解除验证。
+
+## 历史样本核查
+
+按抓取时间区分原 30 条与副本新增 5 条。下表编号均为 `index_pk`。
+
+| 原样本 | 编号 | 核查和处理 |
+|---|---|---|
+| 工人日报邻篇 17 条 | 657、1369、1538、2155、2196、3948、4123、4346、4347、4362、4468、4474、4488、5393、5486、5518、5519 | 个别版面的索引编号按 N+1 拼接后指向邻篇。例如 2196 取回 4468 对应的救人报道。不能用相邻编号猜测原稿。全部保留 title_mismatch、needs_review |
+| 工人日报越界 7 条 | 1965、4368、5487、1367、1294、5373、5824 | 解码后仅有“此信息不存在”和换行。无正文容器，快照、下载和核验均为 unavailable，警告 not_found，不自动重试 |
+| 工人日报海报 2 条 | 3216《快递员、外卖员防护知识知多少？》、4863《快递、外卖小哥疫情防护指南》 | 标题、来源、日期可取，空 `#ccontent` 配合 `#imgs img`。各保留一条原始图片地址到 articles.images_json，正文仍为空，标 image_only、needs_review |
+| 光明日报链错 1 条 | 2627 | 索引《奋斗，新时代青春的底色》指向新华社《习近平向东帝汶当选总统奥尔塔致贺电》。单独回放原归档仍为 title_mismatch、needs_review |
+| 中青报短稿 | 1695 | 《图片新闻》完整图说 65 字 |
+| 工人日报短稿 | 5250 | 《为“八大群体”送体检》完整图说 74 字 |
+| 工人日报制图稿 | 5245 | 仅 8 字“策划/制图:张菁”，没有文字报道 |
+
+三篇短稿保留 low_quality、too_short，不降低 80 字阈值，不补写正文。副本另有工人日报 5933、5975、6013、6022 标题不符，6008《烈日下的奔波》53 字，均继续拦截。工人日报和光明日报按规范化后的主标题及引题、副题组合比对，允许栏目、实体、全半角、空白与标点差异。规范化结果不写回原文。
+
+### 临时副本验收
+
+- 计划 `rider-four-newspapers-2020-2026` 分来源离线重解析人民日报 1,087、工人日报 3,096 条。人民日报 1,087 条验证码快照关联的非 accepted 空行全部清理，快照、下载、详情及核验均为 waiting_auth。详情阶段总计 1,099 条待认证，与解析阶段有重叠。仅人工通过验证后再补采。
+- 全库 5,969 条快照的标识、归档路径、哈希和抓取信息保持一致，1,094 条 attempts 完整保留。对比重解析前后的文章 ID、目标、快照、标题、原文、段落及正文哈希，三报 4,840 条 accepted 全部一致，其中工人日报 3,063、中青报 1,063、光明日报 714。另一个计划的 6 条 accepted 也未变化。
+- 计划 quality_counts 为 accepted 4,840、needs_review 24、low_quality 4。当时排除了 waiting_auth、unavailable 快照及已有有效 accepted 正文的目标下的失败版本。本轮改为按核验状态与抓取时间判断，保留比有效正文更新的未解决失败。历史失败仍可通过审计核查。`PRAGMA integrity_check` 返回 ok，`PRAGMA foreign_key_check` 返回 0 行。副本按 newspaper 导出 `articles.parquet` 共 4,840 行、26 列，全部为非空 accepted 正文，未混入验证码页。
+- 将 `data/html/index/37/379a3bdb23faf4d149d162321e595a2f4ddf947394ddd8793548b362a002a686.html.gz` 只读解压，经 MockTransport 交给 CyolAdapter。原计划第 35 号窗口“外卖师傅”在副本中重试后提交成功，empty_confirmed=True、is_last=True、reported_hits=0。新版列表仅允许唯一零计数横幅行和空提示行，无链接及结果行 class。多余行、矛盾计数、验证墙、关键词不符均拒收。
+- 合成验证页经重解析进入 waiting_auth，不自动请求。模拟人工验证后的补采通过身份检查，详情、下载、解析均 succeeded，关联 accepted，旧快照 unavailable，26 列 Parquet 仅含新正文。
 
 ## 里程碑与复现
 
@@ -15,16 +41,21 @@
 | O2 | B06–B09 | 交接记录累计 744 项通过。当前 O2 专项文件含 119 项 |
 | O3 | B10、㉑、㉒、文档 | 新增 20 项单元和 3 项集成测试。专项 23 项用时 2.20 秒，当时全量 767 项 |
 | 生产修复复审 | C1、H1–H5、M1–M5、L1 | 三报专项 200 项，含最终审计新增的 23 项边界回归测试。全量 967 项通过 |
+| 人民日报认证介入 | 四类诊断、可见标签页、单页复核、四报隔离 | 新增 48 项。保留既有用例，纯 HTTP 403 的原归档预期按新契约调整为认证暂停且不归档 |
+| 正式采集剩余问题 | 零结果、标题、空响应、海报、验证码清理及监控 | 在 1,015 项基线上新增 25 项。迁移测试核对旧列逐值一致及新列默认空列表，导出测试核对有效质量计数和保留的失败审计 |
+| 统一审计修复 | C1、H1–H5、M1–M6 | 在 1,040 项基线上新增 70 项离线回归测试，覆盖凭证过滤、认证暂停与复核、标题和正文保护、重试、零结果、质量计数与历史清理幂等性 |
+| 边界复审 | C1、H2、H3、H4、M1、M3、M5 | 在 1,110 项基线上新增 56 项离线用例，覆盖配置与诊断凭证、可见验证码与独立验证页、数字分隔符与栏目名、同哈希身份冲突、跨行及 meta 跳转、旧版零结果关键词和共享目标重取后的质量计数 |
 
 O1 和 O2 已作为工作区增量存在。按 O3 验收时的 pytest 收集结果，除上述三个阶段的专项文件外，原有模块共 554 项，含 M4 集成 11 项、CLI 与导出 15 项、runner 10 项。该统计包含既有模块中新加的用例。历史里程碑数字按任务书和交接记录列示。
 
 ```powershell
+& .\.venv\Scripts\python.exe -m pytest tests/unit/test_people_daily_auth_intervention.py -q --tb=short
 & .\.venv\Scripts\python.exe -m pytest tests/unit/test_o3_monitor_cli_export.py tests/integration/test_o3_concurrency_interrupt_and_migration.py -q --tb=short
 & .\.venv\Scripts\python.exe -m pytest -q --tb=short
-git diff --check
+git diff --check -- . ':!config/default.yaml' ':!config/keywords.yaml'
 ```
 
-本次沙箱无法访问系统 pytest 临时目录，在测试进程的 PowerShell 中设置了 `$env:TEMP=(Resolve-Path .pytest_cache).Path` 和 `$env:TMP=$env:TEMP`。常规用户环境可直接运行上列命令。本轮修改范围的 Git 空白检查通过，Windows 的 LF/CRLF 提示为换行转换提醒。
+本次沙箱无法访问系统默认 pytest 子目录，测试时将 PowerShell 进程的 TEMP 和 TMP 指向新建的独立临时目录。常规用户环境可直接运行上列命令。本轮修改范围的 Git 空白检查通过，Windows 的 LF/CRLF 提示为换行转换提醒。
 
 ## B01–B10 验收矩阵
 
@@ -71,7 +102,7 @@ git diff --check
 
 证据见 `tests/unit/test_newspaper_people_daily.py`、O2 专项文件及 `tests/integration/test_m4_resume_and_isolation.py`。
 
-- ⑬ 正常连续请求复用同一客户端，仅首次同步 Cookie，认证失效允许重检，保留 domain、path 和 secure。
+- ⑬ Cookie 兼容模式复用同一客户端，首次同步保留 domain、path 和 secure。仅旧 probe 允许刷新 Cookie 后重检。采集及 auth-check 遇到认证限制立即停止该端点。
 - ⑭ 登录表单、认证重定向、401、noaccess 等认证响应不会写入正文归档。普通稿件中“登录”字样可保留。
 - ⑮ test_cdp_scope 断言 CLI 地址只传给 people_daily。
 - ⑯ 高亮、合法栏目括注及标题组合通过比对，原始全角字符与引语保留。
@@ -105,7 +136,7 @@ git diff --check
 
 ### 停采、备份与升级
 
-先按一次 Ctrl+C，等待旧进程退出。下面使用 SQLite 在线备份接口读取包含已提交 WAL 的一致快照，校验成功才执行初始化。备份只包含数据库，原始归档仍需保留在 `data/html`。首次安装没有数据库时直接执行 init。
+在 Windows VS Code 项目根目录打开 PowerShell。先按一次 Ctrl+C，等待旧进程退出。下面使用 SQLite 在线备份接口读取包含已提交 WAL 的一致快照，校验成功才执行初始化。备份只包含数据库，原始归档仍需保留在 `data/html`。首次安装没有数据库时直接执行 init。
 
 ```powershell
 $py = ".\.venv\Scripts\python.exe"
@@ -116,6 +147,9 @@ if (Test-Path -LiteralPath $db -PathType Leaf) {
     if ($LASTEXITCODE -ne 0) { throw "备份或校验失败，请停止升级" }
     Write-Output $backup
 }
+# 已按开发模式安装的环境会直接使用工作区新版源码，无新增依赖
+& $py -m pytest -q --tb=short
+if ($LASTEXITCODE -ne 0) { throw "离线测试失败，请停止升级" }
 & $py -m newscollector init
 if ($LASTEXITCODE -ne 0) { throw "初始化失败，请检查数据库和磁盘" }
 ```
@@ -175,27 +209,37 @@ $plan = "rider-four-newspapers-2020-2026"
 
 仅全新数据库且确认尚无该计划时，先执行一次 `& $py -m newscollector plan create --config config/rider_four_newspapers.yaml`，再执行上述 resume。按一次 Ctrl+C 后等待在途任务提交；异常中断时，下次 resume 会恢复 running 任务并清理临时文件。已提交页不重抓，未提交的下载可能重发。`orphan_archives` 也可能包含旧检索响应，请自行核查。
 
-### 三处生产故障的恢复顺序
+### 正式采集异常恢复顺序
 
-先按一次 Ctrl+C，等待正式采集进程退出。以下命令沿用现有计划。只在停采后执行 `reparse` 和 `retry`，每条 `resume` 结束后再启动下一条。只有 `resume` 会访问站点。
+先按一次 Ctrl+C，等待正式采集进程退出。以下命令沿用现有计划。只在停采后执行 `reparse` 和 `retry`，每条 `resume` 结束后再启动下一条。`auth-check` 和 `resume` 会访问站点，`reparse`、`retry` 和 `audit` 均可离线执行。
 
 1. **人民日报**。HTTP 200 的“校验验证码”页会在归档前暂停该报详情请求。离线重解析保留历史验证码证据。仅当人民日报直连目标的最新有效快照仍为验证页且无已验收正文时，才标记 `waiting_auth`。补采同哈希错稿后，旧验证快照退役为 `unavailable`，重解析后错稿仍为 `needs_review`。同一条记录可能同时在详情和解析阶段计数，请按阶段核对。仅在唯一文章容器中提取正文。两套模板未命中时，可在同一容器内尝试 `#articleContent` 等明确正文区。标题、日期、版次、独立页面 ID 和本报归属须全部核验，请求 URL 不能自证。邻篇、空正文、摘要或身份冲突均不导出。旧快照缺少身份记录且仅因 `template_miss` 被拒时，离线重解析后仍待复核。核查该来源的其他待复核详情后，可用 `retry --plan $plan --stage detail --source people_daily --reason needs_review` 再补采。同哈希响应仍须完整核验，历史身份冲突继续拒收。
 
 ```powershell
 $py = ".\.venv\Scripts\python.exe"
 $plan = "rider-four-newspapers-2020-2026"
-& $py -m newscollector reparse --plan $plan --source people_daily
+foreach ($source in "people_daily","workercn_grrb") {
+    & $py -m newscollector reparse --plan $plan --source $source
+    if ($LASTEXITCODE -ne 0) { throw "$source 重解析失败" }
+}
 & $py -m newscollector audit --plan $plan --json
 ```
 
-在独立 Chrome 中手动完成人民数据验证，刷新页面确认能看到正文后，再重置待认证详情并补采。若再次出现验证码，停止重试并检查账号状态。
+传入 `--cdp-url` 时，人民日报默认在独立 Chrome 的已有上下文中复用一个可见采集标签页。验证码、登录失效或拒绝访问时会保留该页并尝试置前，CDP 连接失败则先检查端口。其他三报继续运行。标准输出保留 JSON，中文提示写入标准错误。详见[人工验证、单页复核与公开电子报评估](people-daily-auth-and-epaper-assessment.md)。
+
+待采集进程退出并手动完成验证后，执行一次只读复核。只检查一个代表性详情或检索页，不归档、不推进断点。仍受限或无法确认页面时退出码为 1，不要循环重试。
+
+```powershell
+& $py -m newscollector auth-check --plan $plan --source people_daily --cdp-url http://127.0.0.1:9222 --json
+```
+
+仅当返回 `accessible` 时执行以下命令。也可在上一步加 `--reset-on-ok`，成功后跳过两条 retry，直接 resume。
 
 ```powershell
 & $py -m newscollector retry --plan $plan --stage detail --source people_daily --reason waiting_auth
+& $py -m newscollector retry --plan $plan --stage index --source people_daily --reason waiting_auth
 & $py -m newscollector resume --plan $plan --source people_daily --cdp-url http://127.0.0.1:9222
 ```
-
-若索引阶段也显示 `waiting_auth`，在上述 `resume` 前另执行 `& $py -m newscollector retry --plan $plan --stage index --source people_daily --reason waiting_auth`。
 
 2. **光明日报“送餐员”第 6 页**。保留前 5 页和原始断点。`2003-05-30- 00:00:00` 按 2003 年 5 月 30 日判断范围，9 条均在窗口外时正常结束。首次以可写方式打开旧库时，迁移为 `query_hits` 增加 `hit_status` 和 `error_msg`。日期或时间非法的命中标为 `invalid_date`，保留原值并排除在采集和导出范围外。其他计划的合法命中可照常使用。通过 `audit --json` 的 `attempts` 查看本次运行的 `InvalidDate`。迁移前可只读执行 `status` 和 `audit --json`。仅当记录仍为 `needs_review`、错误以 `invalid_date` 开头、日期无效且无关联目标时，才按执行归属或唯一候选计划回填。历史审计不能单独证明同计划各窗口的日期均无效。同页同 ID 混有非法日期时优先保留窗口内合法记录。
 
@@ -212,7 +256,14 @@ $plan = "rider-four-newspapers-2020-2026"
 & $py -m newscollector audit --plan $plan --json
 ```
 
-核对两处窗口均为 `succeeded`，人民日报新增正文计入 `accepted`，再按下节导出 26 列 `articles.parquet`。
+4. **工人日报**。离线重解析已区分不存在提示和海报。对已确认的错稿、短稿及纯图稿不做批量重试。继续采集尚未完成的任务时执行以下命令。
+
+```powershell
+& $py -m newscollector resume --plan $plan --source workercn_grrb
+& $py -m newscollector audit --plan $plan --json
+```
+
+核对索引窗口和各来源的 accepted 计数。人民日报仍待认证时也可导出已有合格正文，须同时保留审计结果，注明缺口。
 
 ### 只读监控、离线重解析与导出
 
@@ -225,11 +276,12 @@ $plan = "rider-four-newspapers-2020-2026"
 & $py -m newscollector audit --plan $plan --json
 ```
 
-停采后按需离线重解析，随后导出。reparse 会更新解析结果，单纯导出可跳过该行。重复导出请另选目录以免覆盖同名文件。
+停采后导出。若尚未执行本次离线重解析，先按上文处理两报，再核对审计。
 
 ```powershell
 $py = ".\.venv\Scripts\python.exe"
 $plan = "rider-four-newspapers-2020-2026"
-& $py -m newscollector reparse --plan $plan --source people_daily
-& $py -m newscollector export --plan $plan --carrier newspaper --out data/exports/four-newspapers
+& $py -m newscollector audit --plan $plan --json
+$out = "data/exports/four-newspapers-$(Get-Date -Format yyyyMMdd-HHmmss-fff)"
+& $py -m newscollector export --plan $plan --carrier newspaper --out $out
 ```

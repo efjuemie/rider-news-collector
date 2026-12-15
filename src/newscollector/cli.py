@@ -13,7 +13,7 @@ from playwright.async_api import Error, async_playwright
 from .archive import HtmlArchive
 from .config import load_config
 from .db.repository import Repository, now
-from .index.importer import ensure_window, import_index, valid_url
+from .index.importer import ensure_window, import_index, safe_diagnostic, valid_url
 from .index.newspapers import get_adapter, list_sources
 from .index.planner import full_range_window, Window, expand_keywords, monthly_windows, plan_capacity
 from .index.ringdata_cdp import (
@@ -406,6 +406,101 @@ def add_keywords(plan: str = typer.Option(...), keyword: list[str] = typer.Optio
         typer.echo(f"Added {repo.upsert_windows(pid, windows)} windows")
 
 
+def _show_auth(info):
+    reason = info["auth_reason"]
+    label, action = {
+        "waiting_auth": ("认证原因待复核", "请在独立 Chrome 中检查登录与访问权限。"),
+        "captcha_required": ("验证码拦截", "请在 Chrome 标签页中手动完成验证。"),
+        "login_expired": ("登录失效", "请在独立 Chrome 中手动登录。"),
+        "cdp_connect_failed": ("CDP 连接失败", "请检查独立 Chrome 和 CDP 端口。"),
+        "access_denied": ("服务器拒绝访问", "请停止采集并联系授权方确认账号权限。"),
+    }[reason]
+    field = "文章标题" if info["stage"] == "detail" else "检索词"
+    typer.echo(f"【人民日报已暂停】{label} ({reason})\n{field}  {info['article_title']}\n"
+               f"检查地址  {info['inspect_url'] or '无安全地址'}\n{action}\n"
+               f"权限复核  {info['check_command']}\n仅在复核通过后依次执行\n"
+               + "\n".join(info["resume_commands"]), err=True)
+
+
+def _auth_target(repo, pid, source):
+    from .runner import detail_record
+
+    row = repo.db.execute(repo.scope + """
+        SELECT * FROM details WHERE source_id=?2 AND scoped_status IN ('waiting_auth','pending')
+        AND carrier!='website' ORDER BY scoped_status='waiting_auth' DESC,index_pk LIMIT 1""",
+                          (pid, source)).fetchone()
+    if row:
+        return detail_record(row), 1, row
+    row = repo.db.execute("""SELECT * FROM windows WHERE plan_id=? AND source_id=?
+        AND status IN ('waiting_auth','pending') ORDER BY status='waiting_auth' DESC,window_id LIMIT 1""",
+                          (pid, source)).fetchone()
+    if row:
+        return Window(row["keyword"], date.fromisoformat(row["start_date"]), date.fromisoformat(row["end_exclusive"]),
+                      row["sort_order"], source), row["next_page_no"], None
+    return None, None, None
+
+
+async def _check_access(cfg, source, target, number, cdp_url, row):
+    from .runner import verify_detail_history
+
+    async with get_adapter(source, config=cfg, cdp_url=cdp_url, cdp_fetch_mode="browser") as adapter:
+        result = await adapter.check_access(target, number, index_url=row["detail_url"] if row else None)
+        if row:
+            with closing(Repository(cfg.paths.db_path, readonly=True)) as repo:
+                parsed = await verify_detail_history(repo, cfg, adapter, target, row, result)
+            if parsed.quality_status != "accepted":
+                raise ValueError("Unconfirmed People Daily identity")
+
+
+@app.command("auth-check")
+def auth_check(plan: str = typer.Option(...), source: str = typer.Option("people_daily"),
+               cdp_url: str | None = typer.Option(None), reset_on_ok: bool = typer.Option(False, "--reset-on-ok"),
+               as_json: bool = typer.Option(False, "--json"), config: Path = typer.Option(DEFAULT)):
+    """Check one People Daily page. Reset waiting tasks only on explicit request and verified access."""
+    from .runner import auth_commands, auth_diagnostic
+
+    if source != "people_daily":
+        raise typer.BadParameter("Only people_daily supports auth-check")
+    cfg = load_config(config)
+    path = cfg.paths.db_path
+    if not path.exists():
+        raise typer.BadParameter("Unknown plan")
+    with SingleInstanceLock(path.with_suffix(".lock")):
+        with closing(Repository(path, readonly=True)) as repo:
+            pid = _plan_row(repo, plan)["plan_id"]
+            _sources(repo, pid, [source])
+            target, number, row = _auth_target(repo, pid, source)
+        if target is None:
+            typer.echo(json.dumps(dict(source=source, status="no_pending")) if as_json else "没有待办任务，无需验证。")
+            return
+        index = isinstance(target, Window)
+        stage = "index" if index else "detail"
+        title = target.keyword if index else target.title_raw
+        url = cfg.newspapers[source]["search_url"] if index else target.detail_url
+        commands = auth_commands(plan, config, cdp_url)
+        report = dict(source=source, stage=stage, article_title=safe_diagnostic(title))
+        try:
+            asyncio.run(_check_access(cfg, source, target, number, cdp_url, row))
+        except AuthRequiredError as exc:
+            report.update(status="waiting_auth", **auth_diagnostic(exc, stage, title, url, commands))
+            _show_auth(report)
+        except (httpx.HTTPError, ValueError, Error) as exc:
+            report.update(status="unconfirmed", error_type=type(exc).__name__)
+            typer.echo("文章身份或页面解析核验未通过，未重置任务。", err=True)
+        else:
+            report.update(status="accessible", **commands)
+            if reset_on_ok:
+                with closing(Repository(path)) as repo:
+                    report["reset"] = repo.reset_auth(pid, source)
+                report["resume_commands"] = report["resume_commands"][-1:]
+        if as_json:
+            typer.echo(json.dumps(report, ensure_ascii=False))
+        elif report["status"] == "accessible":
+            typer.echo(f"accessible  {source}  {report['article_title']}\n" + "\n".join(report["resume_commands"]))
+        if report["status"] != "accessible":
+            raise typer.Exit(1)
+
+
 @app.command("run")
 @app.command("resume")
 def collect(ctx: typer.Context, plan: str = typer.Option(...),
@@ -419,10 +514,13 @@ def collect(ctx: typer.Context, plan: str = typer.Option(...),
     with _open(cfg) as repo:
         pid = _plan_row(repo, plan)["plan_id"]
         result = _run(run_plan(repo, cfg, pid, sources=source, resume=ctx.info_name == "resume",
-                               cdp_url=cdp_url, max_pages=max_pages, max_articles=max_articles))
+                               cdp_url=cdp_url, max_pages=max_pages, max_articles=max_articles,
+                               **({"config_path": config} if config != DEFAULT else {})))
         if result.get("resume_command") and config != DEFAULT:
             result["resume_command"] += " --config '" + str(config).replace("'", "''") + "'"
         typer.echo(json.dumps(result, ensure_ascii=False))
+        for info in result.get("auth_diagnostics", []):
+            _show_auth(info)
 
 
 @app.command("status")

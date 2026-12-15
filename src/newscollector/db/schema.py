@@ -130,7 +130,7 @@ def migrate(db: sqlite3.Connection):
         "windows": dict(source_id=source, pagination_state_json="TEXT", next_retry_at="TEXT", retry_count=counter),
         "index_records": dict(source_id=source, carrier=carrier, edition_raw="TEXT", author_raw="TEXT",
                               next_retry_at="TEXT", detail_retry_count=counter),
-        "articles": dict(intro_title="TEXT", carrier=carrier, source_id=source),
+        "articles": dict(intro_title="TEXT", carrier=carrier, source_id=source, images_json="TEXT NOT NULL DEFAULT '[]'"),
     }
     legacy = ("plan_id", "keyword", "start_date", "end_exclusive", "sort_order")
     legacy_indexes = {

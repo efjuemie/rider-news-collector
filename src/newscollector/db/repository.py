@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, quote, urlsplit
 
 from ..archive import HtmlArchive, decompress_http_body
-from ..config import Config
+from ..config import Config, validate_config_urls
 from ..fetch.downloader import FetchResult, Snapshot, canonicalize_url
 from ..index.base import IndexPageResult, IndexRecordInput, PaginationDrift, validate_page_count
 from ..index.importer import has_credentials, valid_url
@@ -48,6 +48,7 @@ def _usable_detail(source, carrier, url):
 
 class Repository:
     def __init__(self, db_path: Path, *, readonly=False):
+        self.readonly = readonly
         if readonly:
             self.db = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
             self.db.row_factory = sqlite3.Row
@@ -70,6 +71,8 @@ class Repository:
             yield self.db.execute
 
     def create_plan(self, name: str, config: Config, windows=()) -> int:
+        validate_config_urls(config.newspapers)
+        validate_config_urls(json.loads(config.config_json))
         with self.transaction() as execute:
             plan_id = execute("""INSERT INTO plans(name,config_json,config_hash,created_at)
                                  VALUES(?,?,?,?)""",
@@ -434,17 +437,17 @@ class Repository:
                 observed_url = hit[0] if hit else None
             return json.dumps(dict(row, observed_detail_url=observed_url), ensure_ascii=False)
 
-    def prior_detail_identity(self, record, row, snapshot):
+    def prior_detail_identity(self, record, row, digest):
         prior = self.db.execute("""SELECT s.* FROM snapshots s JOIN url_targets u USING(target_id)
             WHERE u.canonical_url=? AND s.content_hash=? AND s.page_class='article'""",
-            (self._direct_key(record), snapshot.raw_path.name.split(".")[0])).fetchone()
+            (self._direct_key(record), digest)).fetchone()
         if prior:
             return self.snapshot_identity({**row, **prior, "verified": None}, refetched=True)
 
     def snapshot_identity(self, row, *, refetched=False):
         """Bind each additional shared link once without changing the original capture."""
         legacy = row["identity_json"] is None
-        if row["source_id"] == "people_daily" and (legacy or row["parse_status"] == "needs_review"):
+        if row["source_id"] == "people_daily" and (refetched or legacy or row["parse_status"] == "needs_review"):
             evidence = self.db.execute("""SELECT i.detail_error,r.verify_warnings_json,u.last_error,
                     group_concat(DISTINCT warning.value) AS warnings
                 FROM index_records i LEFT JOIN record_targets r ON r.index_pk=i.index_pk AND r.verified_snapshot_id=?1
@@ -452,8 +455,11 @@ class Repository:
                 LEFT JOIN articles a ON a.snapshot_id=?1 AND a.source_id=i.source_id
                 LEFT JOIN json_each(a.warnings_json) warning
                 WHERE i.index_pk=?2""", (row["snapshot_id"], row["index_pk"])).fetchone()
+            # For other snapshot states only trust warnings bound to this exact capture.
+            warnings = evidence if legacy or row["parse_status"] == "needs_review" else (
+                evidence["verify_warnings_json"], evidence["warnings"])
             conflicts = [name + "_mismatch" for name in ("id", "title", "date", "edition", "publisher")
-                         if any(name + "_mismatch" in (value or "") for value in evidence)]
+                         if any(name + "_mismatch" in (value or "") for value in warnings)]
             if conflicts:
                 row = {**row, "legacy_conflicts": conflicts}
                 if legacy:
@@ -471,8 +477,9 @@ class Repository:
             identity = identity.get("shared", {}).get(str(pk))
             if identity is None:
                 evidence = self._identity(row["target_id"], pk, row["observed_detail_url"])
-                self.db.execute("""UPDATE snapshots SET identity_json=json_insert(identity_json,?,json(?))
-                    WHERE snapshot_id=?""", (f'$.shared."{pk}"', evidence, row["snapshot_id"]))
+                if not self.readonly:
+                    self.db.execute("""UPDATE snapshots SET identity_json=json_insert(identity_json,?,json(?))
+                        WHERE snapshot_id=?""", (f'$.shared."{pk}"', evidence, row["snapshot_id"]))
                 identity = json.loads(evidence)
         return {**row, **identity}
 
@@ -575,15 +582,44 @@ class Repository:
         self.db.execute("""UPDATE snapshots SET parse_status='unavailable'
             WHERE target_id=? AND snapshot_id<>? AND parse_status='waiting_auth'""", (target_id, snapshot_id))
 
-    def mark_auth_snapshot(self, snapshot_id, index_pk):
+    def mark_not_found(self, snapshot_id):
         with self.transaction() as execute:
-            row = execute("""SELECT s.target_id FROM snapshots s JOIN url_targets u USING(target_id)
-                JOIN record_targets r USING(target_id) WHERE s.snapshot_id=? AND r.index_pk=?
-                AND u.canonical_url LIKE 'direct://people_daily/%'
-                AND NOT EXISTS (SELECT 1 FROM articles a WHERE a.target_id=s.target_id
-                    AND a.quality_status='accepted' AND trim(a.content_raw)<>'')""",
-                (snapshot_id, index_pk)).fetchone()
+            row = execute("""UPDATE snapshots SET page_class='not_found',parse_status='unavailable'
+                WHERE snapshot_id=? AND NOT EXISTS (SELECT 1 FROM articles
+                    WHERE snapshot_id=? AND quality_status='accepted') RETURNING target_id""",
+                (snapshot_id, snapshot_id)).fetchone()
             if not row:
+                return
+            execute("""UPDATE articles SET quality_status='unavailable',warnings_json='["not_found"]'
+                WHERE snapshot_id=? AND quality_status!='accepted' AND trim(content_raw)=''""", (snapshot_id,))
+            execute("""UPDATE record_targets SET verify_status='unavailable',verified_snapshot_id=?,
+                verify_warnings_json='["not_found"]' WHERE target_id=? AND verify_status IS NOT 'accepted'
+                AND (verified_snapshot_id IS NULL OR verified_snapshot_id=?)""", (snapshot_id, row[0], snapshot_id))
+            execute("""UPDATE url_targets SET fetch_status='unavailable',last_error='not_found',next_retry_at=NULL
+                WHERE target_id=? AND NOT EXISTS (SELECT 1 FROM articles WHERE target_id=? AND quality_status='accepted')
+                AND NOT EXISTS (SELECT 1 FROM snapshots WHERE target_id=? AND page_class='article'
+                    AND parse_status NOT IN ('waiting_auth','unavailable'))""", (row[0], row[0], row[0]))
+
+    def mark_auth_snapshot(self, snapshot_id, index_pk, older=()):
+        with self.transaction() as execute:
+            row = execute("""SELECT s.target_id,u.canonical_url FROM snapshots s JOIN url_targets u USING(target_id)
+                JOIN record_targets r USING(target_id) WHERE s.snapshot_id=? AND r.index_pk=?""",
+                (snapshot_id, index_pk)).fetchone()
+            if not row or not row["canonical_url"].startswith("direct://people_daily/"):
+                return
+            execute("""DELETE FROM articles WHERE target_id=? AND quality_status!='accepted'
+                       AND trim(content_raw)='' AND snapshot_id IN (SELECT value FROM json_each(?))""",
+                    (row[0], json.dumps([snapshot_id, *older])))
+            if older:
+                execute("""UPDATE snapshots SET parse_status='unavailable' WHERE target_id=?
+                    AND snapshot_id IN (SELECT value FROM json_each(?))
+                    AND NOT EXISTS (SELECT 1 FROM articles WHERE snapshot_id=snapshots.snapshot_id
+                        AND quality_status='accepted' AND trim(content_raw)<>'')""", (row[0], json.dumps(older)))
+            accepted = execute("""SELECT snapshot_id FROM articles WHERE target_id=?
+                AND quality_status='accepted' AND trim(content_raw)<>''""", (row[0],)).fetchall()
+            if accepted:
+                if not any(a[0] == snapshot_id for a in accepted):
+                    execute("UPDATE snapshots SET parse_status='unavailable' WHERE snapshot_id=?", (snapshot_id,))
                 return
             # Hash reuse makes snapshot IDs unreliable as a freshness indicator.
             if execute("""SELECT 1 FROM snapshots WHERE target_id=? AND snapshot_id<>?
@@ -595,6 +631,7 @@ class Repository:
                        (row[0], snapshot_id, index_pk, snapshot_id)).fetchone():
                 execute("UPDATE snapshots SET parse_status='unavailable' WHERE snapshot_id=?", (snapshot_id,))
                 return
+            self._retire_auth(row[0], snapshot_id)
             execute("UPDATE snapshots SET parse_status='waiting_auth' WHERE snapshot_id=?", (snapshot_id,))
             execute("""UPDATE record_targets SET verify_status='waiting_auth',verified_snapshot_id=?,
                     verify_warnings_json='["AuthRequiredError"]' WHERE target_id=? AND index_pk=?""",
@@ -649,21 +686,22 @@ class Repository:
                      row[0], index_pk, result.quality_status, snapshot_id))
         if result.quality_status != "accepted":
             # Only the same parser key can overwrite a row. Other versions retain their audit evidence.
-            accepted = execute("""SELECT article_id FROM articles WHERE target_id=?
-                AND parser_name=? AND parser_version=? AND quality_status='accepted' AND trim(content_raw)!=''""",
-                               (row[0], result.parser_name, result.parser_version)).fetchone()
-            if accepted:
+            protected = execute("""SELECT article_id FROM articles WHERE target_id=?
+                AND parser_name=? AND parser_version=? AND trim(content_raw)!=''
+                AND (quality_status='accepted' OR ?)""",
+                (row[0], result.parser_name, result.parser_version, not result.body_text.strip())).fetchone()
+            if protected:
                 execute("""UPDATE snapshots SET parse_status='needs_review'
                     WHERE snapshot_id=? AND NOT EXISTS
                     (SELECT 1 FROM articles WHERE articles.snapshot_id=snapshots.snapshot_id
                     AND quality_status='accepted')""", (snapshot_id,))
                 self.record_attempt("parse", snapshot_id, None, "RejectedParse",
                                     ", ".join(result.quality_warnings) or result.quality_status)
-                return accepted[0]
+                return protected[0]
         article = execute("""INSERT INTO articles(target_id,snapshot_id,parser_name,parser_version,
             template_id,title,subtitle,content_raw,paragraphs_json,author_raw,source_raw,published_at_raw,
-            section,edition,body_hash,quality_status,warnings_json,updated_at,intro_title,carrier,source_id)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(target_id,parser_name,parser_version)
+            section,edition,body_hash,quality_status,warnings_json,updated_at,intro_title,carrier,source_id,images_json)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(target_id,parser_name,parser_version)
             DO UPDATE SET snapshot_id=excluded.snapshot_id,template_id=excluded.template_id,title=excluded.title,
             intro_title=coalesce(nullif(excluded.intro_title,''),articles.intro_title),
             carrier=excluded.carrier,source_id=CASE WHEN articles.snapshot_id=excluded.snapshot_id
@@ -673,14 +711,14 @@ class Repository:
             author_raw=excluded.author_raw,source_raw=excluded.source_raw,published_at_raw=excluded.published_at_raw,
             section=excluded.section,edition=excluded.edition,body_hash=excluded.body_hash,
             quality_status=excluded.quality_status,warnings_json=excluded.warnings_json,
-            updated_at=excluded.updated_at RETURNING article_id""",
+            images_json=excluded.images_json,updated_at=excluded.updated_at RETURNING article_id""",
             (row[0], snapshot_id, result.parser_name, result.parser_version, result.template_id,
              result.title, result.subtitle, result.body_text, json.dumps(result.paragraphs, ensure_ascii=False),
              result.author_raw, result.source_raw, result.published_at_raw, result.section, result.edition,
              hashlib.sha256(result.body_text.encode()).hexdigest(), result.quality_status,
              json.dumps(result.quality_warnings, ensure_ascii=False), now(),
              intro_title if intro_title is not None else result.intro_title,
-             carrier, source_id)).fetchone()[0]
+             carrier, source_id, json.dumps(result.images, ensure_ascii=False))).fetchone()[0]
         status = {"accepted": "succeeded", "unavailable": "unavailable"}.get(result.quality_status, "needs_review")
         execute("""UPDATE snapshots SET parse_status=?,parse_profile=? WHERE snapshot_id=?
                 AND (?='succeeded' OR NOT EXISTS (SELECT 1 FROM articles
@@ -768,8 +806,32 @@ class Repository:
                 coalesce(json_extract(evidence,'$.detail_url'),u.original_url)) IS NOT NULL)) """
 
     def quality_counts(self, plan_id: int):
-        return dict(self.db.execute(self._links + """SELECT quality_status,count(*) FROM articles
-            WHERE target_id IN (SELECT target_id FROM links) GROUP BY quality_status""", (plan_id,)))
+        return dict(self.db.execute(self._links + """, graded AS (
+            SELECT a.target_id,a.snapshot_id,s.fetched_at,
+                CASE WHEN a.quality_status!='accepted' THEN a.quality_status
+                     WHEN trim(a.content_raw)<>'' AND EXISTS (
+                         SELECT 1 FROM links l JOIN index_records i USING(index_pk)
+                         WHERE l.target_id=a.target_id AND ((l.verify_status IS NULL AND i.source_id=a.source_id)
+                            OR (l.verify_status='accepted' AND l.verified_snapshot_id=a.snapshot_id)))
+                     THEN 'accepted' ELSE 'needs_review' END AS quality
+            FROM articles a JOIN snapshots s USING(snapshot_id)
+            WHERE a.target_id IN (SELECT target_id FROM links)
+              AND s.parse_status NOT IN ('waiting_auth','unavailable')
+            UNION ALL
+            -- A protected parser key leaves the rejected replacement without an article row.
+            SELECT s.target_id,s.snapshot_id,s.fetched_at,'needs_review'
+            FROM snapshots s WHERE s.parse_status='needs_review' AND s.target_id IN (SELECT target_id FROM links)
+              AND NOT EXISTS (SELECT 1 FROM articles a WHERE a.snapshot_id=s.snapshot_id)
+              AND EXISTS (SELECT 1 FROM attempts WHERE stage='parse' AND ref_id=s.snapshot_id
+                          AND error_type='RejectedParse')
+        ) SELECT quality,count(*) FROM graded g
+          WHERE quality='accepted' OR EXISTS (
+              SELECT 1 FROM links l WHERE l.target_id=g.target_id AND l.verified_snapshot_id=g.snapshot_id
+                AND l.verify_status!='accepted'
+          ) OR NOT EXISTS (
+              SELECT 1 FROM graded b WHERE b.target_id=g.target_id AND b.quality='accepted'
+                AND (b.fetched_at,b.snapshot_id)>=(g.fetched_at,g.snapshot_id))
+          GROUP BY quality""", (plan_id,)))
 
     def export_queries(self, plan_id: int, carrier=None):
         unified = carrier not in (None, "all") or any(s != "ringdata" for s in self.plan_sources(plan_id))
@@ -900,7 +962,8 @@ class Repository:
     ), details AS (
         SELECT i.*,coalesce(observed_detail_url,fallback_url) AS scoped_url,
             CASE WHEN detail_status='succeeded' THEN 'pending' ELSE detail_status END AS scoped_status
-        FROM items i WHERE coalesce(observed_detail_url,fallback_url) IS NOT NULL
+        FROM items i WHERE (coalesce(observed_detail_url,fallback_url) IS NOT NULL
+            OR (source_id='people_daily' AND detail_status='waiting_auth'))
         AND NOT EXISTS (SELECT 1 FROM links l WHERE l.index_pk=i.index_pk AND
             (i.detail_status='succeeded' OR coalesce(json_extract(l.evidence,'$.source'),'')!='detail_url'))
     ) """
@@ -946,7 +1009,7 @@ class Repository:
         AND NOT (t.source_id='people_daily' AND t.status='waiting_auth'
             AND EXISTS (SELECT 1 FROM snapshots newer WHERE newer.target_id=s.target_id
                 AND newer.snapshot_id>s.snapshot_id AND newer.page_class='article'
-                AND newer.status_code BETWEEN 200 AND 299))
+                AND newer.parse_status!='unavailable' AND newer.status_code BETWEEN 200 AND 299))
         AND NOT (t.status IN ('needs_review','waiting_auth') AND EXISTS (
             SELECT 1 FROM articles a JOIN url_targets u USING(target_id)
             WHERE a.target_id=s.target_id AND u.canonical_url LIKE 'direct://%'
@@ -1016,6 +1079,15 @@ class Repository:
             WHERE t.source_id=?2 AND u.fetch_status='retry_wait'""", (plan_id, source)).fetchall()
 
     def retry(self, plan_id, sources, stage, reason):
+        with self.transaction() as execute:
+            return self._retry(execute, plan_id, sources, stage, reason)
+
+    def reset_auth(self, plan_id, source):
+        with self.transaction() as execute:
+            return {stage: self._retry(execute, plan_id, [source], stage, "waiting_auth")
+                    for stage in ("detail", "index")}
+
+    def _retry(self, execute, plan_id, sources, stage, reason):
         table, key, column, clear = {
             "index": ("windows", "window_id", "status", "error_msg=NULL,retry_count=0,next_retry_at=NULL"),
             "detail": ("index_records", "index_pk", "detail_status", "detail_error=NULL,detail_retry_count=0,next_retry_at=NULL"),
@@ -1023,16 +1095,15 @@ class Repository:
         }[stage]
         states = {"transient": ["failed", "retry_wait"], "waiting_auth": ["waiting_auth"],
                   "needs_review": ["needs_review"], "all": ["failed", "retry_wait", "waiting_auth", "needs_review"]}
-        with self.transaction() as execute:
-            execute(self.tasks + f"""UPDATE {table} SET {column}='pending',{clear} WHERE {key} IN (
-                SELECT ref_id FROM tasks WHERE stage=?2 AND source_id IN (SELECT value FROM json_each(?3))
-                AND status IN (SELECT value FROM json_each(?4))
-                AND NOT (stage='detail' AND source_id='gmw_gmrb' AND coalesce(error_msg,'') GLOB 'invalid_date:*'))""",
-                    (plan_id, stage, json.dumps(sources), json.dumps(states[reason])))
-            count = execute("SELECT changes()").fetchone()[0]
-            if count:
-                execute("UPDATE plans SET status='pending' WHERE plan_id=?", (plan_id,))
-            return count
+        execute(self.tasks + f"""UPDATE {table} SET {column}='pending',{clear} WHERE {key} IN (
+            SELECT ref_id FROM tasks WHERE stage=?2 AND source_id IN (SELECT value FROM json_each(?3))
+            AND status IN (SELECT value FROM json_each(?4))
+            AND NOT (stage='detail' AND source_id='gmw_gmrb' AND coalesce(error_msg,'') GLOB 'invalid_date:*'))""",
+                (plan_id, stage, json.dumps(sources), json.dumps(states[reason])))
+        count = execute("SELECT changes()").fetchone()[0]
+        if count:
+            execute("UPDATE plans SET status='pending' WHERE plan_id=?", (plan_id,))
+        return count
 
     def snapshots_for_parse(self, plan_id, source, pending=False):
         return self.db.execute(self._parse_tasks + """

@@ -103,7 +103,7 @@ def _dictionary(out, schemas):
         failures="Open failures by indexed carrier, window failures under unknown",
         plan="Plan name", config_hash="SHA-256 of stored configuration", created_at="Export time UTC",
         version="Collector version", search="Original plan search settings", counts="Rows written by file stem",
-        window_status="Window counts by state", quality_counts="All linked parser results by verdict",
+        window_status="Window counts by state", quality_counts="Active parser results by verdict, excluding superseded failures",
         carrier_filter="Applies only to articles",
         source_summary="Unfiltered source counts, earliest retry in UTC and verified targets updated in the last minute",
     )

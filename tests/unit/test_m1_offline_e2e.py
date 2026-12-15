@@ -203,7 +203,8 @@ def test_scope_and_quality(tmp_path, repo, cfg, fixture):
         assert by_media["乙报"]["article_url"] == url
         records = pq.read_table(out / "index_records.parquet").to_pylist()
         assert {r["provider_id"]:r["original_url"] for r in records}["1"] == expected
-        assert manifest["quality_counts"]["needs_review"] == (1 if plan=="A" else 2)
+        # Both accepted parser versions remain visible. Rejected versions stay in the audit only.
+        assert manifest["quality_counts"] == {"accepted": 2 if plan == "A" else 4}
         audit = (out / "crawl_failures.csv").read_text(encoding="utf-8-sig")
         assert "needs_review" in audit and "low_quality" in audit
 
