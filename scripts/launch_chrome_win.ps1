@@ -3,9 +3,16 @@
     [string]$ProfileDir = (Join-Path (Split-Path $PSScriptRoot) '.local\chrome-profile'),
     [string]$Url = 'https://www.ringdata.com/news/aboutCND',
     [switch]$CheckOnly,
-    [switch]$RequireRunning
+    [switch]$RequireRunning,
+    [switch]$AllowCustomProfile
 )
 $ErrorActionPreference = 'Stop'
+if ($AllowCustomProfile) {
+    if (!$PSBoundParameters.ContainsKey('Port')) { $Port = 9232 }
+    if ($Port -eq 9222) {
+        Write-Output 'Port 9222 is reserved for the legacy browser profile'; exit 3
+    }
+}
 function Find-ChromeExecutable {
     foreach ($root in @($env:ProgramFiles, [Environment]::GetEnvironmentVariable('ProgramFiles(x86)'), $env:LOCALAPPDATA)) {
         if ($root) {
@@ -25,8 +32,11 @@ function Find-ChromeExecutable {
 $localRoot = [IO.Path]::GetFullPath((Join-Path (Split-Path $PSScriptRoot) '.local'))
 $profilePath = [IO.Path]::GetFullPath($ProfileDir).TrimEnd('\')
 $expected = Join-Path $localRoot 'chrome-profile'
-if (![string]::Equals($profilePath, $expected, [StringComparison]::OrdinalIgnoreCase)) {
-    Write-Output 'Only the project .local\chrome-profile is allowed'; exit 3
+$custom = ![string]::Equals($profilePath, $expected, [StringComparison]::OrdinalIgnoreCase)
+if ($custom -ne $AllowCustomProfile.IsPresent -or
+    !$profilePath.StartsWith($localRoot + '\', [StringComparison]::OrdinalIgnoreCase) -or
+    $profilePath.StartsWith($expected + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    Write-Output 'Invalid project profile directory'; exit 3
 }
 $dir = [IO.DirectoryInfo]::new($profilePath)
 while ($dir.FullName.Length -ge $localRoot.Length) {

@@ -1,0 +1,18 @@
+plan_name: "rider-four-websites-2020-2026"
+keywords_file: "config/keywords_websites.yaml"
+search:
+  start_date: "2020-01-01"
+  end_date: "2026-11-30"
+  order: "reverse_chronological"
+  initial_window: "full_range"
+  keyword_tiers: ["primary", "expanded"]
+sources: ["people_cn", "xinhua_net", "chinanews", "cctv_web"]
+export:
+  default_carrier: "all"
+paths:
+  db_path: "data/websites/db/collector.sqlite3"
+  html_dir: "data/websites/html"
+  exports_dir: "data/websites/exports"
+  diagnostics_dir: "data/websites/diagnostics"
+  logs_dir: "data/websites/logs"
+  chrome_profile_dir: ".local/websites-chrome-profile"

@@ -1,8 +1,10 @@
 """Observe browser traffic only. Never replay requests or persist raw CDP responses."""
 import asyncio
 import json
+import os
 import random
 import re
+import stat
 import subprocess
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import replace
@@ -146,14 +148,51 @@ def _params(response):
     return params
 
 
-def verify_cdp(url):
+def browser_profile(root, profile, port=None):
+    local = root / ".local"
+    path = Path(os.path.abspath(root / profile))
+    if local not in path.parents:
+        raise ValueError("Browser profile must be inside the project .local directory")
+    legacy = local / "chrome-profile"
+    if legacy in path.parents:
+        raise ValueError("Browser profile cannot be inside the legacy profile")
+    if path != legacy and port == 9222:
+        raise ValueError("Port 9222 is reserved for the legacy browser profile")
+    current = root
+    for part in path.relative_to(root).parts:
+        current /= part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            break
+        if (not stat.S_ISDIR(info.st_mode) or
+                getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise ValueError("Linked or invalid browser profile")
+    if path.resolve() != path:
+        raise ValueError("Linked browser profile")
+    return path
+
+
+def profile_args(root, profile, port=None):
+    if profile is None:
+        return []
+    path = browser_profile(root, profile, port)
+    if path == root / ".local/chrome-profile":
+        return []
+    return ["-ProfileDir", str(path), "-AllowCustomProfile"]
+
+
+def verify_cdp(url, profile=None):
     match = re.fullmatch(r"http://127\.0\.0\.1:(\d{1,5})/?", url)
     if not match or not 1 <= int(match[1]) <= 65535:
         raise ValueError("Expected project CDP on http://127.0.0.1:<port>")
-    script = Path(__file__).resolve().parents[3] / "scripts/launch_chrome_win.ps1"
+    root = Path(__file__).resolve().parents[3]
+    script = root / "scripts/launch_chrome_win.ps1"
+    flags = profile_args(root, profile, int(match[1]))
     try:
         result = subprocess.run(["powershell.exe", "-NoProfile", "-File", str(script),
-                                 "-Port", match[1], "-RequireRunning"], capture_output=True, timeout=15)
+                                 "-Port", match[1], "-RequireRunning", *flags],
+                                capture_output=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         raise ValueError("Cannot verify project CDP ownership") from None
     if result.returncode:

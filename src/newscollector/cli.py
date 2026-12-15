@@ -22,7 +22,7 @@ from .index.newspapers.people_daily import UnconfirmedPage
 from .index.planner import full_range_window, Window, expand_keywords, monthly_windows, plan_capacity
 from .index.ringdata_cdp import (
     CDP, OUT, AuthRequiredError, LocationError, PageDriftError, ResponseError,
-    RingDataCdpClient, inspect_ringdata, verify_cdp,
+    RingDataCdpClient, browser_profile, inspect_ringdata, profile_args, verify_cdp,
 )
 from .lock import SingleInstanceLock
 
@@ -100,10 +100,19 @@ def probe(source: str = typer.Option(...), keyword: str = typer.Option(...),
         raise typer.Exit(1)
 
 
+def _startup_config(config, *, json_output=False):
+    cfg = load_config(config)
+    # Legacy JSON consumers capture the combined Typer streams.
+    stream = getattr(sys, "__stderr__", None) if json_output else None
+    typer.echo(f"db_path={cfg.paths.db_path} chrome_profile_dir={cfg.paths.chrome_profile_dir}",
+               err=True, file=stream)
+    return cfg
+
+
 @app.command()
 def init(config: Path = typer.Option(DEFAULT)):
     """Initialize storage, recover interrupted tasks and report orphan archives."""
-    cfg = load_config(config)
+    cfg = _startup_config(config)
     cleaned, orphans = recover_storage(cfg)
     typer.echo(cfg.paths.db_path)
     typer.echo(f"Removed {cleaned} temporary files. Found {len(orphans)} orphan archives.")
@@ -115,7 +124,7 @@ def init(config: Path = typer.Option(DEFAULT)):
 def create(name: str | None = typer.Option(None), config: Path = typer.Option(DEFAULT),
            source: list[str] | None = typer.Option(None, "--source")):
     """Create full-range newspaper windows or legacy monthly RingData windows."""
-    cfg = load_config(config)
+    cfg = _startup_config(config)
     name = name or cfg.plan_name
     if not name or not name.strip():
         raise typer.BadParameter("Provide --name or plan_name in the configuration")
@@ -153,28 +162,35 @@ def export(plan: str = typer.Option(...), out: Path | None = typer.Option(None),
 
     cfg = load_config(config)
     with _open(cfg) as repo:
-        if not repo.get_plan(plan):
-            raise typer.BadParameter("Unknown plan")
+        row = _plan_row(repo, plan)
         if out is None:
             if Path(plan).name != plan or plan in ("", ".."):
                 raise typer.BadParameter("Use --out for a plan name containing path components")
             out = cfg.paths.exports_dir / plan / datetime.now().strftime("%Y%m%d-%H%M%S")
         if carrier not in (None, "all", "website", "newspaper", "unknown"):
             raise typer.BadParameter("Invalid carrier")
+        if carrier is None and (cfg.export.explicit or
+                                any(s != "ringdata" for s in repo.plan_sources(row["plan_id"]))):
+            carrier = cfg.export.default_carrier
         export_plan(repo, plan, out, carrier=carrier)
     typer.echo(out)
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-async def _fallback(port, url):
-    profile = ROOT / ".local/chrome-profile"
-    if not valid_url(url) or profile.resolve() != profile or not 1 <= port <= 65535:
+async def _fallback(port, url, profile=None):
+    if not valid_url(url) or not 1 <= port <= 65535:
         raise ValueError("Invalid browser URL, port or isolated profile")
+    default = ROOT / ".local/chrome-profile"
+    profile = browser_profile(ROOT, default if profile is None else profile, port)
     async with async_playwright() as pw:
         context = await pw.chromium.launch_persistent_context(
             profile, headless=False, args=[f"--remote-debugging-port={port}"])
-        await asyncio.to_thread(verify_cdp, f"http://127.0.0.1:{port}")
+        endpoint = f"http://127.0.0.1:{port}"
+        if profile == default:
+            await asyncio.to_thread(verify_cdp, endpoint)
+        else:
+            await asyncio.to_thread(verify_cdp, endpoint, profile)
         page = context.pages[0] if context.pages else await context.new_page()
         await page.goto(url, wait_until="commit")
         typer.echo("Chromium 已启动。请保留此终端，在另一个终端执行探测。")
@@ -195,17 +211,30 @@ def _run(coro):
 
 
 @app.command()
-def browser_launch(port: int = typer.Option(9222, min=1, max=65535),
-                   url: str = typer.Option("https://www.ringdata.com/news/aboutCND"),
-                   check_only: bool = typer.Option(False)):
+def browser_launch(port: int | None = None,
+                   url: str = "https://www.ringdata.com/news/aboutCND",
+                   check_only: bool = False, config: Path | None = None, profile: Path | None = None):
     """Launch an isolated Chrome profile or check local CDP readiness."""
+    try:
+        configured = load_config(config).paths.chrome_profile_dir if config is not None else None
+        if profile is None:
+            profile = configured
+        flags = profile_args(ROOT, profile, port)
+        if configured is not None and configured != ROOT / ".local/chrome-profile" and not flags:
+            raise ValueError("An isolated configuration cannot use the legacy browser profile")
+    except (ValueError, OSError) as exc:
+        raise typer.BadParameter(str(exc), param_hint="--profile") from None
+    if port is None:
+        port = 9232 if flags else 9222
+    if not 1 <= port <= 65535:
+        raise typer.BadParameter("Invalid port")
     args = ["powershell.exe", "-NoProfile", "-File", str(ROOT / "scripts/launch_chrome_win.ps1"),
-            "-Port", str(port), "-Url", url]
+            "-Port", str(port), "-Url", url, *flags]
     if check_only:
         args.append("-CheckOnly")
     code = subprocess.run(args).returncode
     if code == 2 and not check_only:
-        _run(_fallback(port, url))
+        _run(_fallback(port, url, profile))
     elif code:
         raise typer.Exit(code)
 
@@ -629,7 +658,7 @@ def collect(ctx: typer.Context, plan: str = typer.Option(...),
     """Collect newspapers, with optional per-source budgets."""
     from .runner import run_plan
 
-    cfg = load_config(config)
+    cfg = _startup_config(config, json_output=True)
     with _open(cfg) as repo:
         pid = _plan_row(repo, plan)["plan_id"]
         result = _run(run_plan(repo, cfg, pid, sources=source, resume=ctx.info_name == "resume",
