@@ -7,7 +7,7 @@
 | source_id | supports_date_filter | supports_sort | pagination_type | page_size | max_pages / display_cap | supports_direct_fulltext | requires_browser |
 |---|---|---|---|---:|---|---|---|
 | people_cn | 是 | 是，时间倒序 | page | 10 | 未实测，默认不设 | 否，另取原文 | 否 |
-| xinhua_net | 未知 | 有时间排序参数，结果未核实 | page（路由） | 未知 | 未知 | 未知 | 待可见会话验证 |
+| xinhua_net | 否 | 是，时间倒序 | page | 10（配置值） | 未实测，不设 | 否，另取原文 | 是，支持隔离 CDP |
 | chinanews | 是 | 时间排序 | page | 10 | 未知 | 否，另取原文 | 检索无需 |
 | cctv_web | 无任意起止日 | 是，时间倒序 | page | 未知 | 未知 | 否，另取原文 | 检索无需 |
 
@@ -36,7 +36,11 @@
 
 Vite/React 入口 `https://so.news.cn/#search/<searchFields>/<keyword>/<curPage>/<sortField>`，0 分别表示全文和按时间排序。脚本与网络记录确认 GET `https://so.news.cn/getNews?lang=cn&curPage=1&searchFields=0&sortField=0&keyword=...`，前端期待 code === 200 与 content。
 
-直接 HTTPX 和自动化 Playwright Chrome 各一次均收到 HTTP 403、openresty/1.27.1.1、“当前用户较多，请稍后重试”。连续两次后停止。没有有效结果样本，不能推断日期筛选、时间方向、翻页终点、空结果、正文选择器或编码。W2-1 需用户可见的隔离浏览器 CDP（`--config config/rider_four_websites.yaml --port 9232`）或非自动化会话复核。不得在受限会话外循环重试。
+脚本 `index-roHurOro.js` 显示，`content` 含 `resultCount`、`pageCount`、`results`。只有成功且无限制提示的 0、0、空数组组合可确认零结果。`des` 仅作摘要，不跟随 `recommendation`。接口无起止日参数，按时间倒序读取并在本地过滤。
+
+2026-12-15 调度方在 `www.news.cn` 的 politics、sikepro 样本确认正文位于 `#detail`，页头有 `.header-time` 和 `.source`。来源优先保留可见行，避免通用 meta“新华网”覆盖“来源：新华社”。历史域名 `xinhuanet.com` 的模板以合成样本回归。
+
+直接 HTTPX 和自动化 Playwright Chrome 各一次均收到 HTTP 403、openresty/1.27.1.1、“当前用户较多，请稍后重试”。连续两次后停止。尚无成功检索响应样本，实际排序稳定性、末页和容量仍需用户在可见隔离会话（`--config config/rider_four_websites.yaml --port 9232`）复核。不得在受限会话外循环重试。
 
 ### 中国新闻网 · chinanews（W2-2）
 

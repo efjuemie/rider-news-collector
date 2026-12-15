@@ -4,6 +4,7 @@ from .gmw import GmwAdapter
 from .people_cn import PeopleCnAdapter
 from .people_daily import PeopleDailyAdapter
 from .workercn import WorkerCNAdapter
+from .xinhua_net import XinhuaNetAdapter
 
 _NEWSPAPER_ADAPTERS = {
     WorkerCNAdapter.source_id: WorkerCNAdapter,
@@ -11,7 +12,10 @@ _NEWSPAPER_ADAPTERS = {
     CyolAdapter.source_id: CyolAdapter,
     GmwAdapter.source_id: GmwAdapter,
 }
-_WEBSITE_ADAPTERS = {PeopleCnAdapter.source_id: PeopleCnAdapter}
+_WEBSITE_ADAPTERS = {
+    PeopleCnAdapter.source_id: PeopleCnAdapter,
+    XinhuaNetAdapter.source_id: XinhuaNetAdapter,
+}
 _ADAPTERS = {**_NEWSPAPER_ADAPTERS, **_WEBSITE_ADAPTERS}
 
 

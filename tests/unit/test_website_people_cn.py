@@ -62,8 +62,8 @@ def offline(config, handler):
 
 
 def test_registry_and_helpers():
-    assert len(list_sources()) == 4 and list_website_sources() == [SITE]
-    assert list_all_sources() == list_sources() + [SITE]
+    assert len(list_sources()) == 4 and SITE in list_website_sources()
+    assert list_all_sources() == list_sources() + list_website_sources()
     assert stable_provider_id(SITE, URL, " 42 ") == "42"
     assert len(stable_provider_id(SITE, URL).split(":")[1]) == 24
     assert validate_official_url(URL, ["people.com.cn"])

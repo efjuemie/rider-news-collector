@@ -306,7 +306,16 @@ class Repository:
                 validate_page_count(number, len(page.raw_ids), page.raw_total, size, page.is_last)
             elif web_raw:
                 # Official search totals include out-of-window and off-site rows.
-                validate_page_count(number, len(page.raw_ids), total, size, page.is_last)
+                if source == "xinhua_net":
+                    # Skipped newer pages do not advance the committed page number.
+                    cursor = json.loads(window["pagination_state_json"] or "{}")
+                    raw = cursor.get("raw_page", number)
+                    accessible = total
+                    if page.status == "partial_capacity":
+                        accessible = min(total, (raw - 1) * size + len(page.raw_ids))
+                    validate_page_count(raw, len(page.raw_ids), accessible, size, False)
+                else:
+                    validate_page_count(number, len(page.raw_ids), total, size, page.is_last)
             elif source != "ringdata" and not web_eof:
                 validate_page_count(number, len(ids), total, size, page.is_last)
             for position, r in enumerate(records, 1):
@@ -391,7 +400,8 @@ class Repository:
                     error_msg=?,next_retry_at=NULL,retry_count=0,
                     status=CASE WHEN ? THEN 'partial_capacity' WHEN ? THEN 'succeeded' ELSE status END WHERE window_id=?""",
                     (number + 1, stamp, state, total, page.page_size,
-                     "Search results exceed accessible pages" if partial else None, partial, page.is_last, window_id))
+                     (page.error_msg or "Search results exceed accessible pages") if partial else None,
+                     partial, page.is_last, window_id))
 
     def _detail_windows(self, index_pk, plan_id):
         # Resolve only plans without a public link. Existing direct links may

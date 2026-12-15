@@ -87,9 +87,10 @@ def detect_restriction(status_code, text, content_type=""):
     if status_code != 200 or not text.strip():
         return "needs_review"
     if re.search(r"验证码|滑动验证|安全验证|人机验证|访问受限|访问已?被(?:限制|拒绝)|拒绝访问|禁止访问|"
-                 r"captcha|\bwaf\b|access denied|forbidden", text, re.I):
+                 r"captcha|\bwaf\b|waf\s*拦截|access denied|forbidden", text, re.I):
         return "waiting_auth"
-    if re.search(r"(访问|操作|请求)(过于|太)?频繁|当前用户较多|稍后再试|too many requests|rate limit", text, re.I):
+    if re.search(r"(访问|操作|请求)((过于|太)?频繁|频率过高|次数超过限制)|系统繁忙|当前用户较多|稍后再试|"
+                 r"too many requests|rate limit", text, re.I):
         return "retry_wait"
     if "html" in content_type or text.lstrip().startswith("<"):
         visible = strip_html_tags(re.sub(r"<(script|style|head)\b.*?</\1>", "", text, flags=re.I | re.S))

@@ -363,18 +363,19 @@ async def _index(repo, pid, source, adapter, stop, stats, delay, retries, search
                 error_msg=NULL,next_retry_at=NULL,retry_count=0 WHERE window_id=?""",
                             (json.dumps(cursor), now(), key))
             return True
-        if status == "partial_capacity":
+        if status == "partial_capacity" and source != "xinhua_net":
             repo.db.execute("""UPDATE windows SET status='partial_capacity',reported_hits=coalesce(?,reported_hits),
                 error_msg=?,updated_at=? WHERE window_id=?""",
                             (page.reported_hits, getattr(page, "error_msg", None), now(), key))
             return True
-        if status != "succeeded":
+        if status not in ("succeeded", "partial_capacity"):
             error = getattr(page, "error_msg", None) or status
             retries.failure("index", key, ValueError(error), row["retry_count"], status,
                             getattr(page, "next_page_state", None), getattr(page, "response_url", None) or search_url,
                             (getattr(page, "headers", None) or {}).get("Retry-After", ""))
             return True
-        if number == 1 and state is None:
+        # Xinhua scans raw pages until a verified date boundary or the actual cap.
+        if number == 1 and state is None and source != "xinhua_net":
             search = json.loads(repo.db.execute("SELECT config_json FROM plans WHERE plan_id=?", (pid,)).fetchone()[0])["search"]
             caps = adapter.capabilities()
             if isinstance(page, WebPage) and page.observed_cap:

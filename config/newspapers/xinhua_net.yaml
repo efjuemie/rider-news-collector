@@ -1,0 +1,9 @@
+source_id: xinhua_net
+search_url: https://so.news.cn/getNews
+allowed_domains: [news.cn, xinhuanet.com]
+page_size: 10
+capabilities:
+  supports_date_filter: false
+  supports_sort: true
+  pagination_type: page
+  requires_browser: true

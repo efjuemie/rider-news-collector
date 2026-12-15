@@ -149,3 +149,32 @@ templates:
   - <<: *people_cn
     id: people_cn_legacy
     body_xpath: '//*[@id="rwb_zw"] | //*[contains(concat(" ",normalize-space(@class)," ")," box_con ")][not(//*[@id="rwb_zw"])]'
+  - &xinhua_net
+    id: xinhua_net_modern
+    only_source: "xinhua_net"
+    source_id: xinhua_net
+    carrier: website
+    domains: [news.cn]
+    verified: true
+    title_xpath: '//h1 | //*[contains(concat(" ",normalize-space(@class)," ")," title ")][not(//h1)]'
+    body_xpath: '//*[@id="detail"]'
+    source_xpath: &xinhua_source >-
+      //*[contains(concat(" ",normalize-space(@class)," ")," source ")]
+      [not(ancestor-or-self::*[self::p or self::aside or self::nav or self::footer
+      or @id="detail" or @id="p-detail" or contains(concat(" ",normalize-space(@class)," ")," main-aticle ")
+      or (@class | @id)[contains(translate(.,"SIDE","side"),"side")
+      or contains(translate(.,"FOOTER","footer"),"footer")
+      or contains(translate(.,"NAV","nav"),"nav")
+      or contains(translate(.,"RECOMMEND","recommend"),"recommend")
+      or contains(translate(.,"RELATED","related"),"related")
+      or contains(translate(.,"RANK","rank"),"rank")
+      or contains(translate(.,"HOT","hot"),"hot")]])]
+    published_at_xpath: '//*[contains(concat(" ",normalize-space(@class)," ")," header-time ")]'
+  - <<: *xinhua_net
+    id: xinhua_net_legacy
+    verified: false
+    domains: [xinhuanet.com]
+    title_xpath: '//h1 | //*[contains(concat(" ",normalize-space(@class)," ")," h-title ")][not(//h1)]'
+    body_xpath: '//*[@id="p-detail" or @id="detail"] | //*[contains(concat(" ",normalize-space(@class)," ")," main-aticle ")][not(//*[@id="p-detail" or @id="detail"])]'
+    source_xpath: *xinhua_source
+    published_at_xpath: '//*[contains(concat(" ",normalize-space(@class)," ")," h-time ")]'

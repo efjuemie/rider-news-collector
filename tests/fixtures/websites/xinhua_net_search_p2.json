@@ -1,0 +1,17 @@
+{
+  "synthetic": true,
+  "code": 200,
+  "content": {
+    "resultCount": 11,
+    "pageCount": 2,
+    "results": [
+      {
+        "title": "100名外卖骑手走进驿站",
+        "url": "http://www.xinhuanet.com/local/2020-01/01/c_1123456789.htm",
+        "pubtime": "2020-01-01",
+        "sitename": "新华网",
+        "des": "驿站迎来骑手。"
+      }
+    ]
+  }
+}
