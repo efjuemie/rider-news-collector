@@ -1,0 +1,99 @@
+import codecs
+
+import pytest
+
+from newscollector.fetch.classifier import classify_page
+from newscollector.fetch.encoding import decode_html
+
+
+@pytest.mark.parametrize("name", ["gbk", "gb18030"])
+def test_gb(name, fixture):
+    decoded = decode_html(fixture(name))
+    assert decoded.encoding == "gb18030"
+    assert "“天气真好！”" in decoded.text
+    if name == "gb18030":
+        assert "𠀀骑手" in decoded.text
+
+
+def test_priority(fixture):
+    data = fixture("utf8")
+    assert decode_html(data).text == data.decode()
+    assert decode_html(codecs.BOM_UTF8 + data).text == data.decode()
+    assert decode_html(data, "text/html; charset=latin1").text == data.decode("latin1")
+    assert "encoding_conflict" in decode_html(data, "charset=latin1").warnings
+    assert "encoding_conflict" in decode_html(fixture("gbk"), "charset=gb18030").warnings
+    assert decode_html("ＡＢＣ，中文".encode()).text == "ＡＢＣ，中文"
+    assert "high_mojibake" in decode_html("中�".encode(), "charset=utf-8").warnings
+
+
+@pytest.mark.parametrize("name,host,code,kind", [
+    ("utf8", "news.test", 200, "article"), ("brief", "news.test", 200, "article"),
+    ("js", "news.test", 200, "js_shell"), ("wall", "news.test", 200, "blocked_or_paywall"),
+    ("empty", "news.test", 200, "js_shell"), ("captcha", "news.test", 200, "blocked_or_paywall"),
+    ("wechat", "mp.weixin.qq.com", 200, "blocked_or_paywall"),
+    ("utf8", "www.toutiao.com", 200, "blocked_or_paywall"),
+    ("utf8", "baijiahao.baidu.com", 200, "blocked_or_paywall"),
+    ("404", "news.test", 404, "not_found"), ("404", "news.test", 200, "not_found"),
+    ("home", "news.test", 200, "home_redirect"), ("js", "news.test", 429, "rate_limited"),
+    ("js", "news.test", 503, "transient_error"), ("js", "news.test", None, "transient_error")])
+def test_pages(fixture, name, host, code, kind):
+    url = f"https://{host}/a"
+    final = f"https://{host}/" if name == "home" else url
+    assert classify_page(url, final, code, fixture(name).decode()) == kind
+
+
+@pytest.mark.parametrize("name", ["xhtml", "evidence", "sms"])
+def test_brief_and_footer(fixture, name):
+    assert classify_page("a", "a", 200, fixture(name).decode()) == "article"
+
+
+def test_short_gbk(fixture):
+    decoded = decode_html(fixture("short_gbk"))
+    assert decoded.text == "<p>骑手</p>" and "encoding_ambiguous" in decoded.warnings
+
+
+
+def test_wall_after_teaser(fixture):
+    assert classify_page("a", "a", 200, fixture("gated").decode()) == "blocked_or_paywall"
+
+
+
+@pytest.mark.parametrize("word", ["骑手", "外卖", "送餐", "驿站", "美团"])
+def test_gb2312_zones(fixture, word):
+    text = fixture("short_gbk").decode("gbk").replace("骑手", word)
+    decoded = decode_html(text.encode("gbk"))
+    assert decoded.text == text and decoded.encoding == "gb18030"
+
+
+@pytest.mark.parametrize("name", ["loginnews", "loginprompt", "loginform"])
+def test_login_context(fixture, name):
+    expected = "article" if name == "loginnews" else "blocked_or_paywall"
+    assert classify_page("a", "a", 200, fixture(name).decode()) == expected
+
+
+
+def test_login_with_long_article(fixture):
+    assert classify_page("a", "a", 200, fixture("site_login").decode()) == "article"
+
+
+@pytest.mark.parametrize("prompt", ["开通会员阅读全文", "付费阅读全文", "购买后查看全文",
+                                   "请登录后查看全文", "本文为付费内容", "继续阅读请登录"])
+def test_text_gate(fixture, prompt):
+    text = fixture("loginprompt").decode().replace("请先登录后阅读", prompt)
+    assert classify_page("a", "a", 200, text) == "blocked_or_paywall"
+
+
+@pytest.mark.parametrize("tag,prompt", [("p", "付费阅读全文"), ("div", "开通会员阅读全文"),
+                                        ("a", "购买后查看全文"), ("button", "请登录后查看全文"),
+                                        ("span", "本文为付费内容"), ("p", "继续阅读 请登录")])
+def test_preview_gate(fixture, tag, prompt):
+    text = fixture("site_login").decode().replace("</article>", f"<{tag}>{prompt}</{tag}></article>")
+    assert classify_page("a", "a", 200, text) == "blocked_or_paywall"
+
+
+def test_gb_punctuation():
+    text = "驿站，驿站！"
+    decoded = decode_html(text.encode("gbk"))
+    assert decoded.text == text and decoded.encoding == "gb18030"
+    assert "encoding_ambiguous" in decoded.warnings
+

@@ -1,0 +1,11 @@
+{
+  "_fixture": "synthetic, shortened page",
+  "status": 1,
+  "message": "",
+  "data": {
+    "pageSize": 15,
+    "pageIndex": 0,
+    "total": 0,
+    "data": []
+  }
+}

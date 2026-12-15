@@ -1,0 +1,29 @@
+syntheticCallback({
+  "isBlock": false,
+  "result": {
+    "total": "4",
+    "count": "4",
+    "list": [
+      {
+        "title": "法治活水润陇原",
+        "url": "https://epaper.gmw.cn/gmrb/html/content/202612/13/content_32789.html",
+        "synopsis": "检索片段：<b>外卖</b><b>骑手</b>……",
+        "master": "光明日报",
+        "pubtime": "2026-12-13 00:00:00"
+      },
+      {
+        "title": "街头见闻",
+        "url": "https://epaper.gmw.cn/gmrb/html/content/202612/12/content_32788.html",
+        "synopsis": "检索片段：<b>外卖</b><b>骑手</b>……",
+        "master": "光明日报",
+        "pubtime": "2026-12-12 00:00:00"
+      }
+    ]
+  },
+  "page": {
+    "totalCount": 4,
+    "numPerPage": 2,
+    "currentPage": 1,
+    "pageCount": 0
+  }
+});

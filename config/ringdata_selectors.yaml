@@ -1,0 +1,47 @@
+# 2026-12-15 已登录 Chrome 实测。接口只用于匹配页面被动响应。
+xhr:
+  method: POST
+  url_pattern: '^https://www\.ringdata\.com/api/news/v1/ESQuery(?:\?|$)'
+  records_path: data.esSearchResult.esHitList
+  total_path: data.esSearchResult.total
+  fields:
+    provider_id: id
+    title_raw: entity.title
+    publisher_raw: entity.media_name
+    date_raw: entity.pub_time
+    summary_raw: entity.ctHighLight
+  page_param: from
+  page_size_param: pageSize
+  max_page_size: 50
+  date_inclusive: true
+  detail_url_template: 'https://www.ringdata.com/news/detail?id={id}'
+  detail_url_pattern: '^https://www\.ringdata\.com/api/news/v1/searchEntityById(?:\?|$)'
+  original_url_path: data.url
+  detail_fields:
+    title: data.title
+    publisher: data.mediaName
+    published_at: data.pubTime
+    reference_content: data.content
+
+selectors:
+  search_input: .search-btn  # 实测搜索控件，查询通过结果页 URL 初始化
+  search_submit: .search-btn
+  result_list: .result-list
+  result_rows: .result-list .list-item
+  fields:
+    title_raw: h3.title a.responsive-xs-title
+  detail_link: h3.title a.responsive-xs-title
+  original_url: null
+  pagination: .el-pagination
+  next_page: .el-pagination .btn-next
+  page_size_select: .responsive-xs-select-total
+  page_size_options: [每页20条, 每页30条, 每页50条]
+  page_size_option: 每页50条  # null 禁用自动切换
+  sort_select: .responsive-xs-select-sort
+  sort_options: {1: 按时间降序, 2: 按相关度}
+  supports_time_asc: false
+
+probes:
+  authenticated: null
+  results_ready: .result-list
+  no_results: .el-empty

@@ -1,0 +1,23 @@
+{
+  "_fixture": "synthetic, single result",
+  "status": 1,
+  "message": "",
+  "data": {
+    "pageSize": 15,
+    "pageIndex": 0,
+    "total": 1,
+    "data": [
+      {
+        "id": "grrb-20261130-5-0",
+        "paperName": "grrb",
+        "paperDate": "2026-11-30",
+        "pageId": "grrb-20261130-5",
+        "headline": "街巷观察",
+        "title": "<font color=red>驿站</font>里的对话",
+        "subTitle": "听一名外卖骑手讲述",
+        "author": "记者 甲",
+        "content": "检索片段：“<font color=red>外卖骑手</font>”……"
+      }
+    ]
+  }
+}

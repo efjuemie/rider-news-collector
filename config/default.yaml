@@ -1,0 +1,35 @@
+search:
+  start_date: "2020-01-01"
+  end_date: "2026-11-30"
+  order: "reverse_chronological"
+  initial_window: "month"
+  reported_display_cap: 10000
+  split_threshold: 8500
+  keyword_tiers: ["tier1_core"]
+
+index:
+  page_delay_seconds: [0.8, 1.8]
+  detail_delay_seconds: [0.5, 1.2]
+  page_timeout_seconds: 35
+
+fetch:
+  global_concurrency: 28
+  per_host_concurrency: 3
+  per_host_min_interval_seconds: 0.5
+  connect_timeout_seconds: 6
+  read_timeout_seconds: 15
+  max_attempts: 2
+  defer_browser_render: true
+
+parse:
+  worker_threads: 4
+  default_engine: "trafilatura"
+  fallback_engine: "gne"
+
+paths:
+  db_path: "data/db/collector.sqlite3"
+  html_dir: "data/html"
+  exports_dir: "data/exports"
+  diagnostics_dir: "data/diagnostics"
+  logs_dir: "logs"
+  chrome_profile_dir: ".local/chrome-profile"

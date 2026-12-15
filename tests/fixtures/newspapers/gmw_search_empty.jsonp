@@ -1,0 +1,14 @@
+syntheticCallback({
+  "isBlock": false,
+  "result": {
+    "total": "0",
+    "count": "0",
+    "list": []
+  },
+  "page": {
+    "totalCount": 0,
+    "numPerPage": 2,
+    "currentPage": 1,
+    "pageCount": 0
+  }
+});

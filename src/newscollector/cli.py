@@ -1,0 +1,459 @@
+import asyncio
+import json
+import subprocess
+from contextlib import closing, contextmanager
+from dataclasses import asdict, replace
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+import httpx
+import typer
+from playwright.async_api import Error, async_playwright
+
+from .archive import HtmlArchive
+from .config import load_config
+from .db.repository import Repository, now
+from .index.importer import ensure_window, import_index, valid_url
+from .index.newspapers import get_adapter, list_sources
+from .index.planner import full_range_window, Window, expand_keywords, monthly_windows, plan_capacity
+from .index.ringdata_cdp import (
+    CDP, OUT, AuthRequiredError, LocationError, PageDriftError, ResponseError,
+    RingDataCdpClient, inspect_ringdata, verify_cdp,
+)
+from .lock import SingleInstanceLock
+
+app = typer.Typer(help="Rider news collector")
+plan_app = typer.Typer(help="Manage collection plans.")
+app.add_typer(plan_app, name="plan")
+DEFAULT = Path("config/default.yaml")
+
+
+@contextmanager
+def _open(config):
+    path = config.paths.db_path
+    with SingleInstanceLock(path.with_suffix(".lock")), closing(Repository(path)) as repo:
+        yield repo
+
+
+def recover_storage(cfg):
+    with _open(cfg) as repo:
+        for path in (cfg.paths.html_dir, cfg.paths.exports_dir, cfg.paths.diagnostics_dir, cfg.paths.logs_dir):
+            path.mkdir(parents=True, exist_ok=True)
+        repo.recover_interrupted_runs()
+        archive = HtmlArchive(cfg.paths.html_dir)
+        cleaned = archive.cleanup_temp_files()
+        cleaned += HtmlArchive(cfg.paths.html_dir / "index").cleanup_temp_files()
+        paths = (row[0] for row in repo.db.execute("SELECT raw_path FROM snapshots"))
+        return cleaned, archive.find_orphan_files(paths)
+
+
+@app.command()
+def probe(source: str = typer.Option(...), keyword: str = typer.Option(...),
+          start: str = typer.Option(...), end: str = typer.Option(...),
+          out: Path | None = typer.Option(None), config: Path = typer.Option(DEFAULT)):
+    """Inspect one search page without opening collection storage."""
+    if out is not None and out.exists():
+        raise typer.BadParameter("Output file already exists", param_hint="--out")
+    if source not in list_sources():
+        raise typer.BadParameter("Unknown newspaper")
+    cfg = load_config(config)
+    try:
+        window = full_range_window(keyword, date.fromisoformat(start), date.fromisoformat(end), source)
+    except ValueError as exc:
+        raise typer.BadParameter("Expected an inclusive YYYY-MM-DD range") from exc
+    report = {"source_id": source}
+    try:
+        adapter = get_adapter(source, config=cfg)
+        result = asyncio.run(adapter.probe(keyword, window))
+        if result.status == "succeeded" and result.plan_action is None:
+            result = result.with_plan(window, adapter.capabilities())
+        report.update(asdict(result))
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, NotImplementedError) as exc:
+        report.update(status="failed", error_type=type(exc).__name__)
+        if isinstance(exc, httpx.HTTPStatusError):
+            report["status_code"] = exc.response.status_code
+    diagnostic = json.dumps(report, ensure_ascii=False, indent=2)
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with out.open("x", encoding="utf-8") as file:
+                file.write(diagnostic + "\n")
+        except FileExistsError:
+            raise typer.BadParameter("Output file already exists", param_hint="--out") from None
+    typer.echo(diagnostic)
+    if report["status"] != "succeeded":
+        raise typer.Exit(1)
+
+
+@app.command()
+def init(config: Path = typer.Option(DEFAULT)):
+    """Initialize storage, recover interrupted tasks and report orphan archives."""
+    cfg = load_config(config)
+    cleaned, orphans = recover_storage(cfg)
+    typer.echo(cfg.paths.db_path)
+    typer.echo(f"Removed {cleaned} temporary files. Found {len(orphans)} orphan archives.")
+    for path in orphans:
+        typer.echo(path.as_posix())
+
+
+@plan_app.command()
+def create(name: str | None = typer.Option(None), config: Path = typer.Option(DEFAULT),
+           source: list[str] | None = typer.Option(None, "--source")):
+    """Create full-range newspaper windows or legacy monthly RingData windows."""
+    cfg = load_config(config)
+    name = name or cfg.plan_name
+    if not name or not name.strip():
+        raise typer.BadParameter("Provide --name or plan_name in the configuration")
+    search = cfg.search
+    words = expand_keywords(cfg.keywords, search.keyword_tiers)
+    sources = list(dict.fromkeys(source or cfg.enabled_sources()))
+    if not sources and cfg.sources:
+        raise typer.BadParameter("No sources enabled")
+    windows = []
+    for source_id in sources or ["ringdata"]:
+        if source_id == "ringdata":
+            for word in words:
+                windows.extend(monthly_windows(word, search.start_date, search.end_date))
+        elif source_id in list_sources():
+            windows.extend(full_range_window(word, search.start_date, search.end_date, source_id) for word in words)
+        else:
+            raise typer.BadParameter(f"Unknown source {source_id}")
+    if source:
+        settings = json.loads(cfg.config_json)
+        settings["sources"] = sources
+        cfg = replace(cfg, sources=sources, config_json=json.dumps(
+            settings, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+    with _open(cfg) as repo:
+        if repo.get_plan(name):
+            raise typer.BadParameter("Plan already exists")
+        repo.create_plan(name, cfg, windows)
+    typer.echo(f"{name} ({len(windows)} windows)")
+
+
+@app.command()
+def export(plan: str = typer.Option(...), out: Path | None = typer.Option(None),
+           carrier: str | None = typer.Option(None), config: Path = typer.Option(DEFAULT)):
+    """Export plan articles, index records and audits."""
+    from .export import export_plan
+
+    cfg = load_config(config)
+    with _open(cfg) as repo:
+        if not repo.get_plan(plan):
+            raise typer.BadParameter("Unknown plan")
+        if out is None:
+            if Path(plan).name != plan or plan in ("", ".."):
+                raise typer.BadParameter("Use --out for a plan name containing path components")
+            out = cfg.paths.exports_dir / plan / datetime.now().strftime("%Y%m%d-%H%M%S")
+        if carrier not in (None, "all", "website", "newspaper", "unknown"):
+            raise typer.BadParameter("Invalid carrier")
+        export_plan(repo, plan, out, carrier=carrier)
+    typer.echo(out)
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+async def _fallback(port, url):
+    profile = ROOT / ".local/chrome-profile"
+    if not valid_url(url) or profile.resolve() != profile or not 1 <= port <= 65535:
+        raise ValueError("Invalid browser URL, port or isolated profile")
+    async with async_playwright() as pw:
+        context = await pw.chromium.launch_persistent_context(
+            profile, headless=False, args=[f"--remote-debugging-port={port}"])
+        await asyncio.to_thread(verify_cdp, f"http://127.0.0.1:{port}")
+        page = context.pages[0] if context.pages else await context.new_page()
+        await page.goto(url, wait_until="commit")
+        typer.echo("Chromium 已启动。请保留此终端，在另一个终端执行探测。")
+        await context.wait_for_event("close", timeout=0)
+
+
+def _run(coro):
+    try:
+        return asyncio.run(coro)
+    except LocationError:
+        raise typer.Exit(1) from None  # Capture already printed a bounded diagnostic.
+    except (AuthRequiredError, PageDriftError, ResponseError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from None
+    except Error:
+        typer.echo("浏览器操作失败，请检查 CDP 连接或 Playwright Chromium 安装。", err=True)
+        raise typer.Exit(1) from None
+
+
+@app.command()
+def browser_launch(port: int = typer.Option(9222, min=1, max=65535),
+                   url: str = typer.Option("https://www.ringdata.com/news/aboutCND"),
+                   check_only: bool = typer.Option(False)):
+    """Launch an isolated Chrome profile or check local CDP readiness."""
+    args = ["powershell.exe", "-NoProfile", "-File", str(ROOT / "scripts/launch_chrome_win.ps1"),
+            "-Port", str(port), "-Url", url]
+    if check_only:
+        args.append("-CheckOnly")
+    code = subprocess.run(args).returncode
+    if code == 2 and not check_only:
+        _run(_fallback(port, url))
+    elif code:
+        raise typer.Exit(code)
+
+
+def _window(keyword, start, end):
+    try:
+        first, last = date.fromisoformat(start), date.fromisoformat(end)
+        if not keyword.strip() or str(first) != start or str(last) != end:
+            raise ValueError
+        return Window(keyword, first, last + timedelta(days=1))
+    except (ValueError, OverflowError):
+        raise typer.BadParameter("请提供关键词及有效的 YYYY-MM-DD 起止日期") from None
+
+
+@app.command("inspect-ringdata")
+def inspect_command(keyword: str = typer.Option(...), start: str = typer.Option(...),
+                    end: str = typer.Option(...), cdp_url: str = typer.Option(CDP),
+                    out: Path = typer.Option(OUT),
+                    check_containment_keyword: str = typer.Option("京东外卖骑手")):
+    """Observe a logged-in tab and write redacted structural evidence."""
+    _window(keyword, start, end)
+    report = _run(inspect_ringdata(keyword, start, end, cdp_url=cdp_url, out=out,
+                                   check_containment_keyword=check_containment_keyword))
+    if report["status"] != "succeeded":
+        raise typer.Exit(1)
+
+
+@app.command("import-index")
+def import_command(plan: str = typer.Option(...), file: Path = typer.Option(..., exists=True, dir_okay=False),
+                   keyword: str = typer.Option(...), start: str = typer.Option(...),
+                   end: str = typer.Option(...), provider: str = typer.Option("ringdata")):
+    """Import an authorized CSV, JSON or JSONL export into an existing plan."""
+    window = replace(_window(keyword, start, end), source_id=provider)
+    with _open(load_config()) as repo:
+        try:
+            stats = import_index(repo, file, plan=plan, window=window, provider=provider)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from None
+    typer.echo(json.dumps(stats, ensure_ascii=False))
+    if not stats["accepted"]:
+        raise typer.Exit(1)
+
+
+def _unbalanced_quotes(text):
+    pairs = {"\u201c": "\u201d", "\u2018": "\u2019", "\u300c": "\u300d", "\u300e": "\u300f"}
+    stack = []
+    for char in text:
+        if char in pairs:
+            stack.append(pairs[char])
+        elif char in pairs.values() and (not stack or stack.pop() != char):
+            return True
+    return bool(stack)
+
+
+async def _smoke(repo, cfg, plan, window, target):
+    from .fetch.downloader import AsyncDownloader, canonicalize_url
+    from .parse.pipeline import parse_html
+
+    stats = dict(indexed=0, details_resolved=0, attempted=0, downloaded=0, accepted=0,
+                 passed=0, mojibake=0, unbalanced_quotes=0, sample_articles=[])
+    seen = set()
+    budget = 2 * target
+    async with RingDataCdpClient(cfg) as client, AsyncDownloader(
+            cfg.fetch, HtmlArchive(cfg.paths.html_dir)) as downloader:
+        if not repo.get_plan(plan):
+            repo.create_plan(plan, cfg)
+        wid = ensure_window(repo, plan, window)
+        partial = False
+        for number in range(1, 6):
+            page = await client.fetch_page(window.keyword, window.start_date, window.end_exclusive,
+                                           number, detail_limit=0)
+            repo.commit_index_page(wid, page)
+            if number == 1 and page.reported_hits is not None:
+                partial = plan_capacity(window, page.reported_hits, cfg.search.split_threshold,
+                                        cfg.selectors.get("supports_time_asc", False),
+                                        cfg.search.reported_display_cap) == "partial_capacity"
+            stats["indexed"] += len(page.records)
+            records = list(page.records)
+            offset = 0
+            while offset < len(records) and budget and stats["passed"] < target:
+                size = min(4, target - stats["passed"], budget, len(records) - offset)
+                batch = []
+                for i in range(offset, offset + size):
+                    record = records[i]
+                    if not record.original_url and record.detail_url:
+                        record = records[i] = await client.resolve_detail(record)
+                        stats["details_resolved"] += int(bool(record.original_url))
+                    if record.original_url:
+                        canonical = canonicalize_url(record.original_url)
+                        if canonical not in seen:
+                            seen.add(canonical)
+                            batch.append((record, canonical))
+                offset += size
+                budget -= size
+                if not batch:
+                    continue
+                # Same page fingerprint. Repository adds only missing plan/target links.
+                repo.commit_index_page(wid, replace(page, records=records))
+                jobs = []
+                for record, url in batch:
+                    row = repo.db.execute("""SELECT target_id FROM url_targets JOIN record_targets
+                        USING(target_id) JOIN index_records USING(index_pk)
+                        WHERE canonical_url=? AND provider=? AND provider_id=?""",
+                        (url, record.provider, record.provider_id)).fetchone()
+                    if row:
+                        jobs.append((record, row[0]))
+                results = await asyncio.gather(*(downloader.download(r.original_url) for r, _ in jobs))
+                for (record, tid), fetched in zip(jobs, results, strict=True):
+                    sid = repo.commit_fetch_result(tid, fetched)
+                    stats["attempted"] += 1
+                    if not sid or fetched.fetch_status != "succeeded" or fetched.page_class != "article":
+                        continue
+                    stats["downloaded"] += 1
+                    snap = fetched.latest
+                    parsed = parse_html(snap.decoded.text, snap.final_url, record.title_raw,
+                                        cfg.templates, snap.decoded.warnings)
+                    aid = repo.commit_parse_result(sid, parsed)
+                    text = parsed.body_text
+                    bad = "\ufffd" in text or "high_mojibake" in snap.decoded.warnings
+                    quotes = _unbalanced_quotes(text)
+                    stats["mojibake"] += bad
+                    stats["unbalanced_quotes"] += quotes
+                    if parsed.quality_status == "accepted":
+                        stats["accepted"] += 1
+                        if not bad and not quotes:
+                            stats["passed"] += 1
+                            if len(stats["sample_articles"]) < 5:
+                                stats["sample_articles"].append(dict(
+                                    article_id=aid, parser=parsed.parser_name, characters=len(text),
+                                    paragraphs=len(parsed.paragraphs)))
+            if page.is_last or not budget or stats["passed"] >= target:
+                break
+        if partial:
+            with repo.transaction() as execute:
+                execute("UPDATE windows SET status='partial_capacity',updated_at=? WHERE window_id=?",
+                        (now(), wid))
+            stats["window_status"] = "partial_capacity"
+    return stats
+
+
+@app.command()
+def m2_smoke(plan: str | None = typer.Option(None), keyword: str | None = typer.Option(None),
+             start: str | None = typer.Option(None), end: str | None = typer.Option(None),
+             target_articles: int = typer.Option(25, min=1, max=50)):
+    """Sample one short window, at most five pages and twice the target in downloads."""
+    cfg = load_config()
+    with _open(cfg) as repo:
+        if plan:
+            if any((keyword, start, end)):
+                raise typer.BadParameter("请选择 --plan 或 --keyword --start --end")
+            row = repo.get_plan(plan)
+            pending = repo.list_pending_windows(row["plan_id"]) if row else []
+            if not pending:
+                raise typer.BadParameter("没有可用的待采集窗口")
+            item = pending[0]
+            last = date.fromisoformat(item["end_exclusive"])
+            window = Window(item["keyword"], max(date.fromisoformat(item["start_date"]),
+                                                 last - timedelta(days=7)), last, item["sort_order"])
+        else:
+            window = _window(keyword or "", start or "", end or "")
+            if (window.end_exclusive - window.start_date).days > 7:
+                raise typer.BadParameter("烟雾验证最多 7 天")
+            plan = f"m2-smoke-{keyword}-{start}-{end}"
+        stats = _run(_smoke(repo, cfg, plan, window, target_articles))
+    typer.echo(json.dumps(dict(plan=plan, **stats), ensure_ascii=False))
+    if stats["passed"] < target_articles:
+        raise typer.Exit(1)
+
+
+def _plan_row(repo, name):
+    row = repo.get_plan(name)
+    if row is None:
+        raise typer.BadParameter("Unknown plan")
+    return row
+
+
+def _sources(repo, pid, source):
+    try:
+        return repo.plan_sources(pid, source)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+@plan_app.command("add-keywords")
+def add_keywords(plan: str = typer.Option(...), keyword: list[str] = typer.Option(..., "--keyword"),
+                 source: list[str] | None = typer.Option(None, "--source"), config: Path = typer.Option(DEFAULT)):
+    """Append full-range windows using the original plan's inclusive date range."""
+    if any(not word.strip() for word in keyword):
+        raise typer.BadParameter("Empty keyword")
+    with _open(load_config(config)) as repo:
+        row = _plan_row(repo, plan)
+        pid = row["plan_id"]
+        search = json.loads(row["config_json"])["search"]
+        start, end = date.fromisoformat(search["start_date"]), date.fromisoformat(search["end_date"])
+        windows = []
+        for sid in _sources(repo, pid, source):
+            for word in dict.fromkeys(keyword):
+                if sid == "ringdata":
+                    windows.extend(monthly_windows(word, start, end))
+                else:
+                    windows.append(full_range_window(word, start, end, sid))
+        typer.echo(f"Added {repo.upsert_windows(pid, windows)} windows")
+
+
+@app.command("run")
+@app.command("resume")
+def collect(ctx: typer.Context, plan: str = typer.Option(...),
+            source: list[str] | None = typer.Option(None, "--source"), config: Path = typer.Option(DEFAULT),
+            cdp_url: str | None = typer.Option(None), max_pages: int | None = typer.Option(None, min=0),
+            max_articles: int | None = typer.Option(None, min=0)):
+    """Collect newspapers, with optional per-source budgets."""
+    from .runner import run_plan
+
+    cfg = load_config(config)
+    with _open(cfg) as repo:
+        pid = _plan_row(repo, plan)["plan_id"]
+        result = _run(run_plan(repo, cfg, pid, sources=source, resume=ctx.info_name == "resume",
+                               cdp_url=cdp_url, max_pages=max_pages, max_articles=max_articles))
+        typer.echo(json.dumps(result, ensure_ascii=False))
+
+
+@app.command("status")
+@app.command("audit")
+def report(ctx: typer.Context, plan: str = typer.Option(...), config: Path = typer.Option(DEFAULT),
+           as_json: bool = typer.Option(False, "--json")):
+    """Inspect a consistent WAL snapshot, including during collection."""
+    from .monitor import plan_audit_summary, plan_status_summary, render
+
+    path = load_config(config).paths.db_path
+    if not path.exists():
+        raise typer.BadParameter("Unknown plan")
+    with closing(Repository(path, readonly=True)) as repo:
+        summary = plan_audit_summary if ctx.info_name == "audit" else plan_status_summary
+        data = summary(repo, _plan_row(repo, plan)["plan_id"])
+    if as_json:
+        typer.echo(json.dumps(data, ensure_ascii=False))
+    else:
+        render(data)
+
+
+@app.command()
+def retry(plan: str = typer.Option(...), stage: str = typer.Option(...),
+          reason: str = typer.Option("transient"), source: list[str] | None = typer.Option(None, "--source"),
+          config: Path = typer.Option(DEFAULT)):
+    """Reset failed tasks without discarding checkpoints."""
+    if stage not in ("index", "detail", "fetch") or reason not in ("all", "transient", "waiting_auth", "needs_review"):
+        raise typer.BadParameter("Invalid retry stage or reason")
+    with _open(load_config(config)) as repo:
+        pid = _plan_row(repo, plan)["plan_id"]
+        count = repo.retry(pid, _sources(repo, pid, source), stage, reason)
+        typer.echo(f"Reset {count} {stage} tasks")
+
+
+@app.command("reparse")
+def reparse_command(source: str | None = typer.Option(None), plan: str | None = typer.Option(None),
+                    config: Path = typer.Option(DEFAULT)):
+    """Reparse archived article snapshots without network access."""
+    from .runner import reparse
+
+    cfg = load_config(config)
+    with _open(cfg) as repo:
+        pid = _plan_row(repo, plan)["plan_id"] if plan else None
+        if source and source not in [*list_sources(), "ringdata"]:
+            raise typer.BadParameter("Unknown source")
+        typer.echo(f"Reparsed {reparse(repo, cfg, pid, source)} snapshots")
+

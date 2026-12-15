@@ -1,0 +1,339 @@
+# 四家主流报刊检索与全文采集程序续开发任务书（Antigravity × Codex CLI 协同版）
+
+版本：v2.1（M3/M4 续开发｜新对话冷启动适配）  
+项目名称：`rider-news-collector`  
+开发平台：Windows 10/11（PowerShell 优先开发与验证；路径使用 `pathlib` 保持 macOS 可移植）  
+适用范围：当前已完成 M1、M2（325 项单元测试通过）的新闻报刊采集工程。本文件为 M3/M4 续开发唯一权威契约，数据源与本轮范围以本文件为准。
+
+---
+
+## 0. 新开对话冷启动、调度与缓存省额度规范（强制执行）
+
+### 0.1 角色分工与绝对红线
+
+| 角色 | 职责范围 | 严禁越界行为 |
+|---|---|---|
+| **Antigravity（调度层）** | 按 M3-A → M3-B（逐家单轮）→ M4 派发任务；检查测试门禁；控制上下文体积 | 严禁一次性把四家报刊全部编码任务塞进同一轮对话 |
+| **Codex CLI（开发层）** | 复用既有底座开发统一多源框架、四家报刊适配器、只读 `probe` 工具、离线 fixture、确定性断点测试及导出 | **严禁自行执行真实批量爬取（`run` / `resume`）**；严禁破坏既有 325 项基线测试；严禁实现第 9 节排除项 |
+| **人类研究者（执行层）** | 必要时运行 `browser-launch` / 只读 `probe` 提供页面诊断；验收交付后自行运行小样本试跑与 7 年正式采集 | 无需手动编写代码或大规模手工复制 HTML |
+
+### 0.2 新对话冷启动与 Prompt 缓存优化规则
+
+1. **冷启动标准动作（M3-A 第一步）**：
+   - 先读取根目录静态契约 `AGENTS.md`、`pyproject.toml`、现有数据库 `schema.py` 与 `importer.py`；
+   - 运行 `pytest -q --tb=short` 验证 325 passed 基线；**禁止修改 `AGENTS.md` 的固定核心前缀**，最大化前缀缓存命中率。
+2. **一报一轮（隔离上下文）**：
+   - M3-B 阶段每次仅给 Codex CLI 当前一家报刊的规格（第 4.x 节）和该站脱敏诊断文件，避免四家网站的 HTML/JSON 互相污染上下文。
+   - 同一里程碑内连续修复优先复用同一会话；跨里程碑或切换报刊时开启干净会话。
+3. **防上下文膨胀与止损**：
+   - 严禁读取 `data/`、`logs/`、`.local/`、`exports/` 中的大体积快照或全量日志；
+   - 离线测试 fixture 单文件控制在 15KB 以内（保留核心列表/分页/正文 DOM 或脱敏 JSON 即可）；
+   - 测试统一使用短输出：`pytest tests/unit/test_xxx.py -q --tb=short`；
+   - 同一站点结构探测或定位连续失败 2 次即止损，输出 ≤50 行紧凑诊断 JSON，交由用户确认，禁止循环盲试烧额度。
+
+---
+
+## 1. 现有工程衔接与本轮目标
+
+### 1.1 已有成果基线（不得推倒重来）
+
+| 已有阶段 | 已完成成果 | 本轮处置 |
+|---|---|---|
+| M1 | 工程底座、SQLite 10 张核心表（WAL + 单实例 PID 锁）、`httpx` 多域名下载器（含中文编码检测与 TLS 降级）、原子归档、`Trafilatura + GNE + lxml` 解析链路、Parquet/CSV 导出；209 项单测通过 | **核心复用**；数据库仅做增量 migration，不重建第二套下载/解析/队列系统 |
+| M2-A | Windows `browser-launch`（独立 Chrome CDP）、支持 CSV/JSON/JSONL 的 `importer.py` | **核心复用**；需登录/JS/iframe 的报刊复用 CDP 能力 |
+| M2-B | `ringdata_selectors.yaml`、`ringdata-discovery.md`、6 篇实测原文无乱码无截断 | **保留归档**；锐研因免费详情额度耗尽默认不启用，不得影响新数据源 |
+| 基线测试 | 全量 325 passed | 开发前先复验，每里程碑结束均须保持全量回归通过 |
+
+### 1.2 本轮核心目标
+
+新增 **工人日报（`workercn_grrb`）、人民日报（`people_daily`）、中国青年报（`cyol_zgqnb`）、光明日报（`gmw_gmrb`）** 四家主流报刊的检索与全文采集适配器。用户已确认：**当前网络/浏览器环境下四家数据库均可正常看到全文**。
+
+系统须支持单报/多报独立运行、持久化断点续跑、失败重试、多关键词命中关联、载体区分（报纸电子版 vs 网站新闻）、Rich 终端统计与统一 Parquet/CSV 导出。开发完成并通过全部离线测试后，提供开箱即用的 PowerShell 命令交由用户自行运行。
+
+---
+
+## 2. 研究口径、采集顺序与关键词配置
+
+### 2.1 研究数据范围与学术红线
+
+- **时间范围**：`2020-01-01` 至 `2026-11-30`（北京时间 `Asia/Shanghai`，含首尾）。
+- **主要载体口径**：四份报纸电子版实际刊载文章（`carrier=newspaper`）。检索系统若混出普通网站新闻，须准确识别并标记为 `website`（无法确认则标 `unknown`），默认导出正式语料时仅纳入 `newspaper`，其余保留在库中供审计。
+- **原文保真红线**：完整保留标题、引题、副标题、作者、版次、刊期、原文段落顺序、中文全角标点与嵌套引语；所有原始 HTML/JSON 响应均 gzip 归档；**严禁用摘要或高亮片段冒充正文，严禁在爬虫期按关键词词频、新闻倾向或有无引语过滤文章**；预留 `relevance_status`（默认 `unrated`）。
+- **转载与多词命中**：同报同篇被多关键词命中只下载一次正文，但 `query_hits` 保留全部命中词；不同报刊刊载同文须保留各自发布记录。
+
+### 2.2 检索词配置与去重提示
+
+首轮试跑/探测默认使用 `外卖骑手`。正式配置保留分层词组（用户可按需启停）：
+
+~~~yaml
+keywords:
+  primary:
+    - 外卖骑手
+    - 外卖员
+    - 外卖小哥
+    - 送餐员
+    - 网约配送员
+  expanded:
+    - 外卖配送员
+    - 外卖送餐员      # 探测确认子串包含语义后，若被“送餐员”完全覆盖可标记跳过
+    - 送餐小哥
+    - 外卖师傅
+    - 外卖配送人员
+    - 网络配送员
+    - 即时配送员
+    - 配送骑手
+    - 众包骑手
+    - 专送骑手
+    - 美团骑手
+    - 饿了么骑手
+    - 京东外卖骑手    # 探测确认子串包含语义后，若被“外卖骑手”完全覆盖可标记跳过
+    - 蓝骑士
+    - 跑外卖
+    - 送外卖
+~~~
+
+- 默认以单关键词独立检索；不能确认站点是否支持布尔 AND/OR 或精确引号时，严禁猜测拼接语法。
+- 宽泛词（如“骑手”“配送员”）暂不默认启用。
+
+### 2.3 低总量优先与时间倒序切片策略
+
+相比全网聚合库，主流四大报单家 7 年关于外卖骑手的报道通常在数百至数千篇量级，采用**“全时段探测优先 + 触发截断才倒序切片”**策略：
+
+1. 先以完整时段 `[2020-01-01, 2026-12-01)` 探测总命中量与翻页上限；
+2. 若该站点可无截断完整翻页，**直接按时间降序（最新在前）翻完，不强制按月/日切片**，避免白发大量窗口请求；
+3. 若触发展示上限或最大页数截断，且站点支持日期筛选，则**按时间倒序（`2026-11` → `2020-01`）二分或按年/月切片**，优先保证最近年份的高质量连续语料；
+4. 内部日期统一采用半开区间 `[start_date, end_exclusive)`，由各适配器转换为对应站点真实日期格式与首尾包含语义；到达站点最小粒度仍截断时标记 `partial_capacity` 并记录覆盖缺口。
+
+---
+
+## 3. 统一多源架构与 HTTP 优先原则
+
+### 3.1 通用层复用与目录扩展
+
+复用 M1/M2 已建好的 `db/`、`fetch/`、`parse/`、`archive.py`、`runner.py`、`monitor.py`、`export.py`、`index/importer.py` 与 `index/planner.py`，在 `index/` 下新增独立报刊适配包（以实际仓库目录为准做最小侵入扩展）：
+
+~~~text
+src/newscollector/
+  index/
+    base.py                  # 复用/微调通用抽象
+    importer.py              # 复用并兼容无外部 original_url 的详情直出正文
+    planner.py               # 复用并支持全时段探测 + 倒序按需切片
+    ringdata_cdp.py          # 保留不删
+    newspapers/
+      __init__.py
+      base.py                # 统一报刊适配器基类与能力声明
+      workercn.py            # 工人日报
+      people_daily.py        # 人民日报
+      cyol.py                # 中国青年报
+      gmw.py                 # 光明日报
+config/
+  rider_four_newspapers.yaml # 四报默认方案配置（兼容现有 plan 格式）
+  keywords.yaml              # 复用/更新分层词表
+  newspapers/
+    workercn.yaml
+    people_daily.yaml
+    cyol.yaml
+    gmw.yaml
+docs/
+  newspaper-discovery.md     # 四家报刊实测结构、能力与限制记录
+  newspaper-acceptance.md    # 最终测试基线、断点验证与交付报告
+tests/
+  fixtures/newspapers/       # 四家报刊精简离线样本（单文件 ≤15KB）
+~~~
+
+### 3.2 适配器统一契约与“HTTP 优先”原则
+
+每个报刊适配器实现统一接口：
+- `capabilities() -> SourceCapabilities`：声明已验证的日期筛选、排序、分页类型、最大可访问页数、是否支持全文直出、是否需要浏览器/CDP；
+- `probe(query, window) -> ProbeResult`：只读探测首页结构、命中总量（未知则为 `null`）、分页形态与访问状态；
+- `fetch_page(query, window, page_state) -> PageResult`：获取单页标准化索引记录、下一页可序列化游标/状态、是否末页、页指纹及异常状态；
+- `resolve_detail(record) -> DetailResult`：当列表未直接提供全文或公网原文 URL 时，解析详情页返回完整正文/HTML 或真实 `original_url`；
+- `validate_carrier(record) -> Literal["newspaper", "website", "unknown"]`：基于已实测域名/栏目/URL 规则判定载体。
+
+> **实现效率原则（HTTP/JSON 优先）**：探测阶段优先判断目标站检索接口是否支持 **纯 `httpx` GET/POST/JSON 直连**（速度比浏览器快 5–10 倍且更稳定）；仅在站点确需 JS 渲染、复杂 iframe 表单或复用已登录浏览器会话时，才启用既有 Playwright/CDP 能力。四家适配器互相独立，任一家需 CDP 不得牵连其余站点。
+
+---
+
+## 4. 四家报刊适配专项要求与已知线索
+
+下列线索来自用户实测，所有未确认的 DOM/JSON 字段均以只读 `probe` 实测为准，**禁止凭空猜测 CSS 类名或字段名**。
+
+### 4.1 工人日报（`workercn_grrb`）
+
+- **检索入口**：`https://www.workercn.cn/search/result.shtml?query=%E5%A4%96%E5%8D%96%E9%AA%91%E6%89%8B`
+- **电子报入口**：`https://www.workercn.cn/papers/grrb/`
+- **已知电子报 URL 线索**（不假定覆盖全部历史年份）：
+  - `https://www.workercn.cn/papers/grrb/{YYYY}/{MM}/{DD}/{版面}/page.html`
+  - `https://www.workercn.cn/papers/grrb/{YYYY}/{MM}/{DD}/{版面}/news-{编号}.html`
+- **适配要点**：
+  1. 探测“综合 / 文章 / 电子报”分类切换后对应的真实请求（优先确认是否为底层 JSON/XHR 接口可由 `httpx` 直连）；
+  2. 验证日期起止筛选是否真正生效及首尾边界语义，核对分页参数、每页条数与末页标志；
+  3. 严格区分《工人日报》电子报与中工网普通网站新闻；无法可靠筛纯电子报时在本地通过 URL/来源字段分类并标记载体；
+  4. 正文优先复用既有 `Trafilatura/GNE`，若出现版面导航或邻篇干扰则补充精确 `lxml` 模板规则。
+
+### 4.2 人民日报（`people_daily`）
+
+- **数据库入口**：`https://data.people.com.cn/rmrb/`
+- **已知检索参数线索**：`/rmrb/s?type=1&qs=<URL编码JSON>`，解码后实例如下：
+
+~~~json
+{"cds":[{"cdr":"AND","cds":[{"fld":"title","cdr":"OR","hlt":true,"vlr":"AND","qtp":"DEF","val":"外卖骑手"},{"fld":"subTitle","cdr":"OR","hlt":false,"vlr":"AND","qtp":"DEF","val":"外卖骑手"},{"fld":"introTitle","cdr":"OR","hlt":false,"vlr":"AND","qtp":"DEF","val":"外卖骑手"},{"fld":"authors","cdr":"OR","hlt":true,"vlr":"AND","qtp":"DEF","val":"外卖骑手"},{"fld":"contentText","cdr":"OR","hlt":true,"vlr":"AND","qtp":"DEF","val":"外卖骑手"}]}],"obs":[{"fld":"dataTime","drt":"DESC"}]}
+~~~
+
+- **公开电子报参考入口**：`https://paper.people.com.cn/rmrb/pc/`
+- **适配要点**：
+  1. 用户已确认当前环境下可查看全文。保持上述多字段（含 `contentText`）结构化检索语义，实测高级检索中的日期范围 JSON 表达形式与分页机制；
+  2. 若列表或数据库详情页已直接提供完整正文（含段落、作者、引题、副标题、版次），直接归档原始响应并走既有质量校验与入库链路（路径 A/C），**无需重复抓取外部网页，也严禁虚构外部 `original_url`**；
+  3. 严格区分《人民日报》本报与《人民日报海外版》/人民网网站新闻；
+  4. 若采集期间发生登录/认证过期，仅将 `people_daily` 标记为 `waiting_auth` 保留检查点，**严禁阻塞其余三家报刊**。
+
+### 4.3 中国青年报（`cyol_zgqnb`）— 特殊表单/iframe 专项说明
+
+- **全文检索入口**：`http://sou.cyol.com/servlet/SearchServlet.do`（注意为 `http://` 老旧 Servlet 站点）
+- **电子报入口**：`https://zqb.cyol.com/`（已知新旧版 URL 线索：`/html/{YYYY}-{MM}/{DD}/nbs.D110000zgqnb_01.htm` 与 `/pc/layout/{YYYY}{MM}/{DD}/node_01.html`）
+- **用户实测确认的特殊页面行为（高危避坑点）**：
+  > 在文本框输入任何词检索（含高级检索）均可出现结果并看到全文，但**结果页的文本检索框会被清空，且浏览器地址栏 URL 无任何变化**。
+- **专项适配要求**：
+  1. **严禁通过外层 URL 拼接查询参数，也严禁通过读取检索框文本来校验当前关键词**；
+  2. 探测阶段必须通过 Playwright 监听 `request`/`response` 或抓包分析真实表单提交：确认是否为 **POST 提交至 `SearchServlet.do`、iframe 内部局部刷新、隐藏 `<input>` 参数、以及 `JSESSIONID` 等 Session Cookie 绑定**；
+  3. **重点核查字符编码**：老旧 Java Servlet 检索系统常见 `GBK` / `GB2312` 表单编码及响应编码，必须实测中文关键词提交编码，避免按 UTF-8 发送导致搜出乱码或 0 条；
+  4. 确认分页机制（JS 表单提交翻页 / 隐藏页码字段 / iframe POST）；断点恢复或 Session 过期时，通过**重新提交已验证的 POST 表单状态并定位目标页**来恢复，不得盲目刷新外层不变 URL；
+  5. 确认如何限定《中国青年报》电子报（过滤中青在线其他频道），并分别验证新旧两版电子报正文的编码、引语与段落提取。
+
+### 4.4 光明日报（`gmw_gmrb`）
+
+- **高级检索入口**：
+  `https://zhonghua.gmw.cn/gmrb.htm?q=%E5%A4%96%E5%8D%96%E9%AA%91%E6%89%8B&c=n&adv=true&cp=1&limitTime=-&beginTime=&endTime=&tt=false&fm=false&editor=&sourceName=&siteflag=`
+- **电子报入口**：`https://epaper.gmw.cn/gmrb/`
+- **适配要点**：
+  1. 实测 `q`、`cp`（疑似页码）、`beginTime`/`endTime`、`limitTime`、`c`/`tt`/`fm`/`siteflag` 等参数的真实语义；优先验证能否直接通过稳定 GET URL 或底层 JSON 由 `httpx` 拉取；
+  2. 确认结果是否纯属《光明日报》电子报及是否支持正文全文检索，过滤光明网其他频道；
+  3. 验证历史与近期电子报正文布局（含多容器正文拼接、编码、引题/副标题/版次及引语保真）。
+
+---
+
+## 5. 全文获取路径与数据库增量兼容
+
+### 5.1 三条统一全文入库路径
+
+1. **路径 A（响应直出全文）**：搜索响应已包含完整正文（确认非摘要/截断高亮）→ 归档原始响应 → 去除检索高亮标签本身（保留文字）→ 走既有质量检查入库；
+2. **路径 B（公网原文 URL）**：列表提供公开电子报/新闻链接 → 复用既有 `httpx` 下载器、编码检测、原子 gzip 归档与 `Trafilatura/GNE/Template` 解析；
+3. **路径 C（数据库详情页）**：列表返回详情页链接（如人民日报数据库）→ 访问详情页取得全文或真实 `original_url`；两者分别保存，不混用 `detail_url`、`original_url`、`final_url`。
+
+### 5.2 既有 SQLite 10 张表的最小增量迁移
+
+- 保持 M1 既有 10 张表结构与 **WAL + 单实例 PID 文件锁**不变（**严禁引入分布式租约/心跳/`claim_token`**）；
+- 仅通过可幂等执行的增量 migration 按需补充缺失字段，例如：
+  - `windows` / `index_records` 增加 `source_id`、`carrier`（`newspaper / website / unknown`）、`edition_raw`、`author_raw`、`pagination_state_json`；
+  - `articles` 增加 `intro_title`、`carrier`、`source_id`；
+  - 兼容 `importer.py` 与 `index_records` 处理“仅有合法 `detail_url`、无外部 `original_url`”的数据库详情全文记录。
+- 迁移脚本必须兼容已有锐研数据，不得清空历史记录。
+
+---
+
+## 6. 断点续跑、单站隔离与确定性故障测试
+
+### 6.1 持久化检查点与幂等提交
+
+沿用 M1 单进程原子提交模型：**先保存结果，再推进检查点，二者处于同一 `BEGIN IMMEDIATE ... COMMIT` 事务**：
+
+~~~text
+BEGIN IMMEDIATE
+  UPSERT 本页全部 index_records（按 (provider/source_id, provider_id) 幂等）
+  UPSERT query_hits（保留多关键词命中关系）
+  若为路径 B/C，生成唯一 url_targets 或标记 detail_status='pending'
+  若为路径 A（直出全文），落盘原始响应后写入 snapshots 与 articles
+  UPSERT index_pages（含页指纹 page_fingerprint）
+  UPDATE windows 的 next_page_no / pagination_state_json
+COMMIT
+~~~
+
+- **页指纹防漂移**：基于本页稳定 `provider_id`/链接序列计算 SHA-256；连续两页指纹相同立即识别为翻页异常并中止该窗口（记 `needs_review`），不静默当末页；
+- **Windows `Ctrl+C`（`SIGINT`）优雅停机**：停止领取新任务、等待在途短事务完成、刷新日志并断开 CDP（不强关用户 Chrome）；意外退出重启时自动把遗留 `running` 重置为 `pending` 并核对孤立快照文件；
+- **多报刊故障隔离**：单家报刊发生 `waiting_auth`、限流或页面改版时，仅暂停该报刊，其余三家继续执行。
+
+### 6.2 确定性离线集成验收（替代脆弱的线上强杀测试）
+
+在 `tests/integration/` 中通过**离线 mock + 确定性故障注入（提交前抛异常 / 子进程屏障 `os._exit(1)`）** 100% 稳定复现并验证以下 6 项场景：
+
+1. **分页中途停机续跑**：某报跑完前 N 页后触发优雅停止，再 `resume` 从 N+1 页继续，前 N 页 0 重复请求、0 重复入库；
+2. **写事务中途崩溃自愈**：在分页事务 `COMMIT` 前注入崩溃，重启后该页完整补齐且无半条脏数据；
+3. **跨运行去重复用**：正文成功入库后重跑同一方案，0 重复下载；
+4. **追加关键词无损增量**：在已完成方案中追加新词，旧窗口不重置，同篇新闻新增 `query_hits` 且不重抓正文；
+5. **多报独立并发与单站故障隔离**：模拟一家报刊返回 `waiting_auth` 或 503，其余三家正常完成且状态互不干扰；
+6. **特殊站点状态恢复**：模拟中国青年报 POST/iframe 翻页游标序列化恢复与 GBK 编码解析，验证断点不丢页、无乱码。
+
+---
+
+## 7. CLI 命令、监控与统一导出（Windows PowerShell）
+
+沿用现有 Typer CLI 与 Rich 终端看板，新增 `--source` 参数支持单报/多报调度：
+
+~~~powershell
+# 1. 基线复验（M3-A 首步）
+.venv\Scripts\Activate.ps1
+pytest -q --tb=short
+
+# 2. 独立 Chrome 启动（仅需登录/CDP 的站点使用，如人民日报/中青报）
+python -m newscollector browser-launch
+
+# 3. 只读单页结构探测（生成脱敏诊断与能力报告，不批量爬数据）
+python -m newscollector probe --source workercn_grrb --keyword 外卖骑手 --start 2026-11-01 --end 2026-11-07
+python -m newscollector probe --source people_daily --keyword 外卖骑手 --start 2026-11-01 --end 2026-11-07
+python -m newscollector probe --source cyol_zgqnb --keyword 外卖骑手 --start 2026-11-01 --end 2026-11-07
+python -m newscollector probe --source gmw_gmrb --keyword 外卖骑手 --start 2026-11-01 --end 2026-11-07
+
+# 4. 以下真实采集命令由【用户本人】在交付验收后自行运行：
+python -m newscollector plan create --config config/rider_four_newspapers.yaml
+python -m newscollector run --plan rider-four-newspapers-2020-2026 --source workercn_grrb
+python -m newscollector run --plan rider-four-newspapers-2020-2026
+python -m newscollector resume --plan rider-four-newspapers-2020-2026
+python -m newscollector status --plan rider-four-newspapers-2020-2026
+python -m newscollector audit --plan rider-four-newspapers-2020-2026
+python -m newscollector retry --plan rider-four-newspapers-2020-2026 --stage fetch --reason transient
+python -m newscollector reparse --source cyol_zgqnb
+
+# 5. 统一导出（默认导出 Parquet + UTF-8-SIG 审计 CSV，可选 --carrier newspaper）
+python -m newscollector export --plan rider-four-newspapers-2020-2026 --carrier newspaper --out data/exports/four-newspapers
+~~~
+
+- **终端监控指标**：按报刊分列显示当前关键词/日期窗口/页码、报告命中量（未知显 `-` 不编造百分比）、已提交页数、独立索引数、载体分布（`newspaper / website / unknown`）、全文成功数、失败/受限/`waiting_auth` 数量。
+- **导出产物**：`articles.parquet`（全量正文及元数据，含 `article_id, title, subtitle, intro_title, content_raw, paragraphs, publication_date_index, publication_date_page, publisher_raw, original_source, source_id, carrier, author, section, edition, article_url, detail_url, final_url, provider_id, matched_keywords, crawl_time, parser_name, parser_version, quality_status, relevance_status, raw_html_path`）、`index_records.parquet`、`query_hits.parquet`、`window_audit.csv`、`media_coverage.csv`、`crawl_failures.csv`（均 UTF-8-SIG）、`manifest.json`、`data_dictionary.md`。
+
+---
+
+## 8. 分阶段里程碑与验收门禁（供 Antigravity 逐轮调度）
+
+> **强制铁律**：上一里程碑退出门禁未全绿前，不进入下一里程碑；开发全过程 **AI 严禁自行运行真实批量爬取（`run` / `resume`）**。
+
+### M3-A：冷启动基线确认 + 多源通用框架 + 首个试点报刊闭环
+- **任务**：
+  1. 核验现有代码、10 表结构与 325 passed 基线；
+  2. 完成增量 DB migration、统一 `index/newspapers/base.py`、全时段探测+倒序切片规划器扩展及只读 `probe` 命令框架；
+  3. 选取首个试点报刊（默认优先工人日报 `workercn_grrb` 或光明日报 `gmw_gmrb`），获取脱敏结构样本，完成该适配器、精简离线 fixture（≤15KB）与单元测试。
+- **退出门禁**：既有 325 项测试 + 新增框架/试点报刊单测全部通过（`pytest tests/unit -q --tb=short` 全绿）。
+
+### M3-B：其余三家报刊逐家单轮独立适配（每次仅派发一家）
+- **调度方式**：Antigravity 分 3 个独立子轮次依次完成剩余 3 家报刊（`gmw_gmrb` / `workercn_grrb` → `people_daily` → `cyol_zgqnb`）；如需用户运行一次只读 `probe` 采集脱敏诊断样本，明确给出单行命令等待用户返回后再编码。
+- **单家退出门禁**：
+  1. 更新 `docs/newspaper-discovery.md` 对应章节与 `config/newspapers/<site>.yaml`；
+  2. 基于实测脱敏结构建立精简离线 fixture（覆盖正常列表、分页、载体区分、历史/近期正文模板、编码/引语保真、空结果/异常页）；
+  3. 该站全部单元测试通过且既有测试无回归。
+
+### M4：断点恢复确定性验收、监控导出集成与交付
+- **任务**：
+  1. 完成多报刊并发调度、单站故障隔离、Rich 分报刊状态面板、`audit` 与 `export`（支持 `--carrier newspaper`）适配；
+  2. 完成第 6.2 节全部 6 项确定性离线断点故障注入测试；
+  3. 更新 Windows `README.md`（提供用户可直接复制运行的小样本试跑命令与 7 年正式采集命令）及 `docs/newspaper-acceptance.md`。
+- **退出门禁**：全量 `pytest -q --tb=short` 全绿（0 失败、0 跳过关键断言），清晰交付给用户自行执行真机小样本核验与正式采集。
+
+---
+
+## 9. 明确排除项（本轮严禁实现）
+
+1. **严禁 AI 在开发验收阶段自行启动真实批量爬取**（`run` / `resume` 由用户本人执行）。
+2. **严禁引入**：`Newspaper4k`、Scrapy、PostgreSQL 适配层。
+3. **严禁引入分布式任务锁/租约**：不新增 `lease_owner / lease_until / claim_token` 或心跳线程。
+4. **严禁开发 Web UI 与 XLSX 超长正文分段导出**：全量正文导出 Parquet，审计汇总表导出 UTF-8-SIG CSV。
+5. **严禁另写 7 年全报逐日盲遍历目录爬虫**：本轮聚焦四家报刊检索入口与原文获取，不开发全报日期穷举器。
+6. **严禁耦合研究实验分析代码**：不做主题建模、信源识别、话语功能分类或大模型相关性自动标注。

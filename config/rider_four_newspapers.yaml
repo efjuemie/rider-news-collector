@@ -1,0 +1,10 @@
+plan_name: "rider-four-newspapers-2020-2026"
+search:
+  start_date: "2020-01-01"
+  end_date: "2026-11-30"
+  order: "reverse_chronological"
+  initial_window: "full_range"
+  reported_display_cap: 10000
+  split_threshold: 8500
+  keyword_tiers: ["primary"]
+sources: ["workercn_grrb", "people_daily", "cyol_zgqnb", "gmw_gmrb"]

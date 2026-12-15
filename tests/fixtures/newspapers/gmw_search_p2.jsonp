@@ -1,0 +1,29 @@
+syntheticCallback({
+  "isBlock": false,
+  "result": {
+    "total": "4",
+    "count": "4",
+    "list": [
+      {
+        "title": "领航定向 破浪前行",
+        "url": "https://epaper.gmw.cn/gmrb/html/2020-12/09/nw.D110000gmrb_20201209_1-01.htm",
+        "synopsis": "检索片段：<b>外卖</b><b>骑手</b>……",
+        "master": "光明日报",
+        "pubtime": "2020-12-09 00:00:00"
+      },
+      {
+        "title": "街头见闻",
+        "url": "https://epaper.gmw.cn/gmrb/html/2020-12/08/nw.D110000gmrb_20201208_1-01.htm",
+        "synopsis": "检索片段：<b>外卖</b><b>骑手</b>……",
+        "master": "光明日报",
+        "pubtime": "2020-12-08 00:00:00"
+      }
+    ]
+  },
+  "page": {
+    "totalCount": 4,
+    "numPerPage": 2,
+    "currentPage": 2,
+    "pageCount": 0
+  }
+});

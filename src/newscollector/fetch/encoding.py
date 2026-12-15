@@ -1,0 +1,99 @@
+import codecs
+import re
+from dataclasses import dataclass
+
+from charset_normalizer import from_bytes
+
+CHARSET = re.compile(r"""\bcharset\s*=\s*["']?\s*([\w.-]+)""", re.I)
+BOMS = [(codecs.BOM_UTF32_LE, "utf-32"), (codecs.BOM_UTF32_BE, "utf-32"),
+        (codecs.BOM_UTF8, "utf-8-sig"), (codecs.BOM_UTF16_LE, "utf-16"),
+        (codecs.BOM_UTF16_BE, "utf-16")]
+
+
+@dataclass
+class Decoded:
+    text: str
+    encoding: str
+    warnings: list[str]
+    http_charset: str | None = None
+
+    def encoding_field(self) -> str:
+        field = self.encoding
+        if self.http_charset:
+            field += ";http=" + self.http_charset
+        if self.warnings:
+            field += ";warn=" + ",".join(self.warnings)
+        return field
+
+
+def decode_archived(data: bytes, field: str | None) -> Decoded:
+    # A legacy bare codec name records a result, not proof of an HTTP declaration.
+    parts = (field or "").split(";")
+    metadata = dict(part.split("=", 1) for part in parts[1:] if "=" in part)
+    header = "charset=" + metadata["http"] if "http" in metadata else ""
+    decoded = decode_html(data, header)
+    saved = metadata.get("warn", "").split(",")
+    decoded.warnings = list(dict.fromkeys([*filter(None, saved), *decoded.warnings]))
+    return decoded
+
+
+def _gb2312_candidate(data: bytes) -> str | None:
+    if not re.fullmatch(rb"(?:[\x00-\x7f]++|[\xa1-\xa9\xb0-\xf7][\xa1-\xfe])++", data):
+        return None
+    try:
+        return data.decode("gb18030")
+    except UnicodeDecodeError:
+        return None
+
+
+def decode_html(data: bytes, content_type: str = "") -> Decoded:
+    warnings = []
+    header = CHARSET.search(content_type)
+    bom = next((name for marker, name in BOMS if data.startswith(marker)), None)
+    candidates = [header[1] if header else None, bom]
+    for tag in re.findall(r"<meta\b[^>]*>", data[:8192].decode("latin1"), re.I):
+        if match := CHARSET.search(tag):
+            candidates.append(match[1])
+    names = []
+    declarations = set()
+    for candidate in filter(None, candidates):
+        try:
+            name = codecs.lookup(candidate).name
+        except LookupError:
+            warnings.append(f"unknown_charset:{candidate}")
+            continue
+        declarations.add(name.removesuffix("-sig"))
+        if name in ("gb2312", "gbk"):
+            name = "gb18030"
+        if name == "utf-8" and bom == "utf-8-sig":
+            name = bom
+        if name not in names:
+            names.append(name)
+    if len(declarations) > 1:
+        warnings.append("encoding_conflict")
+    for name in names:
+        try:
+            text = data.decode(name)
+            break
+        except (UnicodeError, LookupError):
+            warnings.append(f"decode_failed:{name}")
+    else:
+        try:
+            text, name = data.decode("utf-8"), "utf-8"
+        except UnicodeDecodeError:
+            gb = _gb2312_candidate(data)
+            if gb is not None:
+                text, name = gb, "gb18030"
+                if len(data) < 512:
+                    warnings.append("encoding_ambiguous")
+            else:
+                best = from_bytes(data).best()
+                name = best.encoding if best else "utf-8"
+                text = data.decode(name, errors="replace")
+                if not best or len(data) < 512 or best.coherence < 0.2 or name.lower().startswith("big5"):
+                    warnings.append("encoding_ambiguous")
+                if best and best.chaos > 0.1:
+                    warnings.append("high_mojibake")
+    if text.count("\ufffd") > len(text) * 0.01:
+        warnings.append("high_mojibake")
+    return Decoded(text, name, warnings, header[1] if header else None)
