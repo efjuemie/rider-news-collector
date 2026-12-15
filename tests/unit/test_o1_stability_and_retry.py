@@ -348,7 +348,8 @@ async def test_auth_endpoint_and_public_tasks(repo, local):
             raise AuthRequiredError()
 
     result = await run(repo, local, ok, Locked())
-    assert calls == ["1"] and result["sources"]["people_daily"]["accepted_total"] == 1
+    assert calls == ["1"] and result["sources"]["people_daily"]["accepted_total"] == 0
+    assert repo.db.execute("SELECT fetch_status FROM url_targets").fetchone()[0] == "pending"
     assert repo.db.execute("SELECT count(*) FROM index_records WHERE detail_status='waiting_auth' "
                            "AND detail_retry_count=0").fetchone()[0] == 2
 

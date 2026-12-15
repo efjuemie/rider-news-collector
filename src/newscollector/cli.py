@@ -1,6 +1,9 @@
 import asyncio
+import codecs
 import json
+import os
 import subprocess
+import sys
 from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
 from datetime import date, datetime, timedelta
@@ -15,6 +18,7 @@ from .config import load_config
 from .db.repository import Repository, now
 from .index.importer import ensure_window, import_index, safe_diagnostic, valid_url
 from .index.newspapers import get_adapter, list_sources
+from .index.newspapers.people_daily import UnconfirmedPage
 from .index.planner import full_range_window, Window, expand_keywords, monthly_windows, plan_capacity
 from .index.ringdata_cdp import (
     CDP, OUT, AuthRequiredError, LocationError, PageDriftError, ResponseError,
@@ -440,20 +444,119 @@ def _auth_target(repo, pid, source):
     return None, None, None
 
 
-async def _check_access(cfg, source, target, number, cdp_url, row):
+async def wait_for_human_confirmation(prompt, stop_event):
+    if not sys.stdin or not sys.stdin.isatty():
+        return False
+    typer.echo(prompt, err=True)
+    if os.name == "nt":
+        import msvcrt
+    else:
+        import select
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    line = []
+    extended = False
+    escape = ""
+    while not stop_event.is_set():
+        for _ in range(64):
+            if os.name == "nt":
+                if not msvcrt.kbhit():
+                    break
+                char = msvcrt.getwch()
+                if extended:
+                    extended = False
+                    continue
+                if char in ("\x00", "\xe0"):
+                    extended = True
+                    continue
+            else:
+                if not select.select([sys.stdin], [], [], 0)[0]:
+                    break
+                data = os.read(sys.stdin.fileno(), 1)
+                if not data:
+                    return False
+                char = decoder.decode(data)
+                if not char:
+                    continue
+                if char == "\x1b":
+                    escape = "prefix"
+                    continue
+                if escape == "prefix" and char in ("[", "O"):
+                    escape = "csi_start" if char == "[" else "sequence"
+                    continue
+                if escape == "csi_start":
+                    escape = "sequence"
+                    if char == "[":  # Linux console F1–F5 use ESC [[ A–E.
+                        continue
+                if escape == "sequence" and " " <= char <= "~":
+                    if char >= "@":
+                        escape = ""
+                    continue
+                escape = ""
+            if char == "\x03":
+                stop_event.set()
+                return False
+            if char in ("", "\x04", "\x1a"):
+                return False
+            if char in ("\r", "\n"):
+                answer = "".join(line).strip().lower()
+                if not answer or answer in ("q", "quit", "exit"):
+                    return not answer
+                typer.echo("请按 Enter 继续，或输入 q 后按 Enter 暂停。", err=True)
+                line.clear()
+            elif char in ("\b", "\x7f"):
+                if line:
+                    line.pop()
+            else:
+                line.append(char)
+        else:
+            await asyncio.sleep(0)
+            continue
+        await asyncio.sleep(0.05)
+    return False
+
+
+def _human_options(cdp_url, enabled):
+    if not cdp_url or enabled is False or not sys.stdin or not sys.stdin.isatty():
+        return {}
+    stop = asyncio.Event()
+
+    async def wait(info):
+        field = "文章标题" if info["stage"] == "detail" else "检索词"
+        reason = ("核验未通过 " + ", ".join(info["warnings"]) if info["warnings"]
+                  else "当前页受限 " + info["auth_reason"])
+        prompt = (f"【人民日报等待人工处理】{reason}\n{field}  {info['article_title']}\n"
+                  f"检查地址  {info['inspect_url'] or '无安全地址'}\n"
+                  "请在可见 Chrome 窗口完成验证/登录，待目标正文正常显示后按 Enter 确认继续；"
+                  "输入 q 后按 Enter 或按 Ctrl+C 安全暂停并保存断点。")
+        if info["stage"] == "index":
+            prompt = prompt.replace("待目标正文", "待目标检索页")
+        try:
+            return await wait_for_human_confirmation(prompt, stop)
+        except asyncio.CancelledError:
+            # asyncio.run cancels auth-check on SIGINT. Preserve the visible page.
+            stop.set()
+            return False
+
+    return dict(human_waiter=wait, stop_event=stop)
+
+
+async def _check_access(cfg, source, target, number, cdp_url, row, **options):
     from .runner import verify_detail_history
 
-    async with get_adapter(source, config=cfg, cdp_url=cdp_url, cdp_fetch_mode="browser") as adapter:
-        result = await adapter.check_access(target, number, index_url=row["detail_url"] if row else None)
-        if row:
+    async with get_adapter(source, config=cfg, cdp_url=cdp_url, cdp_fetch_mode="browser", **options) as adapter:
+        async def verify(result):
             with closing(Repository(cfg.paths.db_path, readonly=True)) as repo:
-                parsed = await verify_detail_history(repo, cfg, adapter, target, row, result)
-            if parsed.quality_status != "accepted":
-                raise ValueError("Unconfirmed People Daily identity")
+                return await verify_detail_history(repo, cfg, adapter, target, row, result)
+
+        result = await adapter.check_access(target, number, index_url=row["detail_url"] if row else None,
+                                            verify_history=verify if row else None)
+        if row:
+            return result.parse_result
 
 
 @app.command("auth-check")
 def auth_check(plan: str = typer.Option(...), source: str = typer.Option("people_daily"),
+               wait_for_human: bool | None = typer.Option(None, "--wait-for-human/--no-wait-for-human"),
                cdp_url: str | None = typer.Option(None), reset_on_ok: bool = typer.Option(False, "--reset-on-ok"),
                as_json: bool = typer.Option(False, "--json"), config: Path = typer.Option(DEFAULT)):
     """Check one People Daily page. Reset waiting tasks only on explicit request and verified access."""
@@ -470,33 +573,48 @@ def auth_check(plan: str = typer.Option(...), source: str = typer.Option("people
             pid = _plan_row(repo, plan)["plan_id"]
             _sources(repo, pid, [source])
             target, number, row = _auth_target(repo, pid, source)
+        report = dict(source=source, page_accessible=False, identity_verified=False,
+                      batch_authorization="not_verified", quality_status=None, warnings=[])
         if target is None:
-            typer.echo(json.dumps(dict(source=source, status="no_pending")) if as_json else "没有待办任务，无需验证。")
+            typer.echo(json.dumps(dict(report, status="no_pending")) if as_json else "没有待办任务，无需验证。")
             return
         index = isinstance(target, Window)
         stage = "index" if index else "detail"
         title = target.keyword if index else target.title_raw
         url = cfg.newspapers[source]["search_url"] if index else target.detail_url
         commands = auth_commands(plan, config, cdp_url)
-        report = dict(source=source, stage=stage, article_title=safe_diagnostic(title))
+        report.update(stage=stage, article_title=safe_diagnostic(title))
         try:
-            asyncio.run(_check_access(cfg, source, target, number, cdp_url, row))
+            parsed = asyncio.run(_check_access(cfg, source, target, number, cdp_url, row,
+                                               **_human_options(cdp_url, wait_for_human)))
         except AuthRequiredError as exc:
             report.update(status="waiting_auth", **auth_diagnostic(exc, stage, title, url, commands))
             _show_auth(report)
         except (httpx.HTTPError, ValueError, Error) as exc:
             report.update(status="unconfirmed", error_type=type(exc).__name__)
+            if isinstance(exc, UnconfirmedPage):
+                report.update(page_accessible=True, quality_status=exc.quality_status, warnings=exc.warnings)
             typer.echo("文章身份或页面解析核验未通过，未重置任务。", err=True)
         else:
-            report.update(status="accessible", **commands)
+            report.update(status="accessible", page_accessible=True, identity_verified=True,
+                          quality_status="accepted", warnings=parsed.quality_warnings if parsed else [],
+                          batch_authorization="single_page_verified_only",
+                          guidance="仅本次会话的当前页通过核验。使用 resume --cdp-url 续跑时仍可能需要人工验证。",
+                          **commands)
             if reset_on_ok:
                 with closing(Repository(path)) as repo:
                     report["reset"] = repo.reset_auth(pid, source)
                 report["resume_commands"] = report["resume_commands"][-1:]
         if as_json:
             typer.echo(json.dumps(report, ensure_ascii=False))
-        elif report["status"] == "accessible":
-            typer.echo(f"accessible  {source}  {report['article_title']}\n" + "\n".join(report["resume_commands"]))
+        else:
+            typer.echo(f"{report['status']}  {source}  {report['article_title']}\n"
+                       f"page_accessible={report['page_accessible']} identity_verified={report['identity_verified']} "
+                       f"batch_authorization={report['batch_authorization']}\n"
+                       f"quality_status={report['quality_status']} warnings={report['warnings']}")
+            if report["identity_verified"]:
+                typer.echo(report["guidance"] + " 可用以下命令在终端继续采集并人工处理验证。\n"
+                           + "\n".join(report["resume_commands"]))
         if report["status"] != "accessible":
             raise typer.Exit(1)
 
@@ -504,6 +622,7 @@ def auth_check(plan: str = typer.Option(...), source: str = typer.Option("people
 @app.command("run")
 @app.command("resume")
 def collect(ctx: typer.Context, plan: str = typer.Option(...),
+            wait_for_human: bool | None = typer.Option(None, "--wait-for-human/--no-wait-for-human"),
             source: list[str] | None = typer.Option(None, "--source"), config: Path = typer.Option(DEFAULT),
             cdp_url: str | None = typer.Option(None), max_pages: int | None = typer.Option(None, min=0),
             max_articles: int | None = typer.Option(None, min=0)):
@@ -515,6 +634,7 @@ def collect(ctx: typer.Context, plan: str = typer.Option(...),
         pid = _plan_row(repo, plan)["plan_id"]
         result = _run(run_plan(repo, cfg, pid, sources=source, resume=ctx.info_name == "resume",
                                cdp_url=cdp_url, max_pages=max_pages, max_articles=max_articles,
+                               **_human_options(cdp_url, wait_for_human),
                                **({"config_path": config} if config != DEFAULT else {})))
         if result.get("resume_command") and config != DEFAULT:
             result["resume_command"] += " --config '" + str(config).replace("'", "''") + "'"

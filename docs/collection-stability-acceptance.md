@@ -1,8 +1,8 @@
 # 四报采集稳定性与并发优化验收
 
-2026-12-15 · Windows PowerShell · Python 3.11.16 · 基线 `6b63ca4`
+2026-12-15 · Windows PowerShell · Python 3.11.16 · 基线 `f2fc55a`
 
-**七项边界修复离线验收通过。全量测试 1,166 项通过，0 失败，耗时 108.51 秒。** 唯一警告为 urllib3 提示未安装可选 SOCKS 依赖 PySocks。本次未验证 SOCKS 代理。
+定向测试 288 项通过（人民日报认证 217 项、O1 稳定性与重试 71 项），耗时 35.59 秒。全量离线测试 1,268 项通过，0 失败，耗时 121.61 秒。两次运行各有 1 条 urllib3 警告，提示未安装可选依赖 PySocks。本次复审累计新增 70 项用例，覆盖认证遮罩、401/403 恢复、正文加载、短讯、检索绑定、临时错误重试和 Linux 控制台功能键。
 
 本轮使用临时 SQLite、合成页面、模拟 HTTP 与 Chrome，未访问正式库或外网。内存库核验确认 11 张表及 articles 三列唯一键保持不变，临时导出测试确认 articles.parquet 为 26 列。AGENTS.md、config/default.yaml 和 config/keywords.yaml 的 SHA-256 与本轮开始时一致。两份配置已有的本地差异（H6）未纳入修复。
 
@@ -55,7 +55,7 @@ O1 和 O2 已作为工作区增量存在。按 O3 验收时的 pytest 收集结�
 git diff --check -- . ':!config/default.yaml' ':!config/keywords.yaml'
 ```
 
-本次沙箱无法访问系统默认 pytest 子目录，测试时将 PowerShell 进程的 TEMP 和 TMP 指向新建的独立临时目录。常规用户环境可直接运行上列命令。本轮修改范围的 Git 空白检查通过，Windows 的 LF/CRLF 提示为换行转换提醒。
+本次沙箱无法访问系统默认 pytest 子目录，测试时通过 PYTEST_ADDOPTS 指定工作区 .pytest_cache 下独立的 --basetemp 目录。常规用户环境可直接运行上列命令。本轮修改范围的 Git 空白检查通过，Windows 的 LF/CRLF 提示为换行转换提醒。
 
 ## B01–B10 验收矩阵
 
@@ -63,7 +63,7 @@ git diff --check -- . ':!config/default.yaml' ':!config/keywords.yaml'
 
 | 问题 | 根因 | 改动与文件 | 验证与结论 |
 |---|---|---|---|
-| B01 | 发现待认证任务即整源退出 | runner.py、db/repository.py 按阶段和端点暂停 | ⑫、⑲ 通过，公开正文可继续 |
+| B01 | 发现待认证任务即整源退出 | runner.py、db/repository.py 按阶段和端点暂停 | ⑫、⑲ 通过，区分已有断点与本轮人工暂停 |
 | B02 | 单篇异常提前返回，瞬态状态码分类不全 | runner.py、fetch/downloader.py、fetch/classifier.py 区分任务、窗口、域名及存储异常 | ⑦–⑩、㉑ 通过，单篇隔离，存储失败停止领取 |
 | B03 | 全部检索完成后才消费正文 | runner.py 在索引页事务提交后消费本报任务 | ⑥ 通过，第二页受阻时第一页已处理 |
 | B04 | 过新页扫描上限被算成失败 | index/newspapers/gmw.py、runner.py 持久化 scan_continue 游标并检查日期顺序 | ⑳ 通过，续接及乱序均有覆盖 |
@@ -96,7 +96,7 @@ git diff --check -- . ':!config/default.yaml' ':!config/keywords.yaml'
 - ⑨ 429 按 Retry-After 冷却，秒数与日期格式均有测试，其他域可继续。
 - ⑩ 关闭抖动后按 15、60、180 秒推进模拟时钟，额度耗尽标 failed。
 - ⑪ 超出等待上限返回 retry_wait 和 UTC 到期时间，异时区排序与空闲等待均有断言。
-- ⑫ 已有认证阻塞时，同报可访问的正文仍被处理。
+- ⑫ 已有认证断点与本轮新触发的暂停分开处理。人民日报详情采集在本轮产生认证暂停诊断后，停止领取本报剩余详情、解析和公开链接任务，其他三报继续。
 
 ### 人民日报 ⑬–⑲
 
@@ -227,13 +227,13 @@ foreach ($source in "people_daily","workercn_grrb") {
 
 传入 `--cdp-url` 时，人民日报默认在独立 Chrome 的已有上下文中复用一个可见采集标签页。验证码、登录失效或拒绝访问时会保留该页并尝试置前，CDP 连接失败则先检查端口。其他三报继续运行。标准输出保留 JSON，中文提示写入标准错误。详见[人工验证、单页复核与公开电子报评估](people-daily-auth-and-epaper-assessment.md)。
 
-待采集进程退出并手动完成验证后，执行一次只读复核。只检查一个代表性详情或检索页，不归档、不推进断点。仍受限或无法确认页面时退出码为 1，不要循环重试。
+交互终端中请在当前采集标签页手动验证，回终端按 Enter 直接核验当前 DOM。仅在进程已退出且留下 `waiting_auth` 时，按下列步骤复核历史断点。单页复核不归档、不推进断点，仍受限时选择退出或核验未通过时退出码为 1。
 
 ```powershell
 & $py -m newscollector auth-check --plan $plan --source people_daily --cdp-url http://127.0.0.1:9222 --json
 ```
 
-仅当返回 `accessible` 时执行以下命令。也可在上一步加 `--reset-on-ok`，成功后跳过两条 retry，直接 resume。
+仅当退出码为 0 且 JSON 的 `status` 为 `accessible` 时执行以下命令。`no_pending` 不触发续跑。也可在上一步加 `--reset-on-ok`，成功后跳过两条 retry，直接 resume。
 
 ```powershell
 & $py -m newscollector retry --plan $plan --stage detail --source people_daily --reason waiting_auth

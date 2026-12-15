@@ -140,21 +140,17 @@ foreach ($source in "people_daily","workercn_grrb") {
 & $py -m newscollector audit --plan $plan --json
 ```
 
-传入 `--cdp-url` 时，人民日报默认在独立 Chrome 的已有上下文中复用一个可见采集标签页。验证码、登录失效或拒绝访问时会保留该页并尝试置前，CDP 连接失败则先检查端口。其他三报继续运行。标准输出保留 JSON，中文提示写入标准错误。详见[人工验证、单页复核与公开电子报评估](docs/people-daily-auth-and-epaper-assessment.md)。
-
-待采集进程退出并手动完成验证后，执行一次只读复核。只检查一个代表性详情或检索页，不归档、不推进断点。仍受限或无法确认页面时退出码为 1，不要循环重试。
+**在 VS Code 的 PowerShell 终端续跑**。保持已登录的独立 Chrome 开启，在项目根目录执行。已有 `waiting_auth` 时，先按[单页复核与重置](docs/people-daily-auth-and-epaper-assessment.md#3-恢复已有的-waiting_auth)处理。
 
 ```powershell
-& $py -m newscollector auth-check --plan $plan --source people_daily --cdp-url http://127.0.0.1:9222 --json
-```
-
-仅当返回 `accessible` 时执行以下命令。也可在上一步加 `--reset-on-ok`，成功后跳过两条 retry，直接 resume。
-
-```powershell
-& $py -m newscollector retry --plan $plan --stage detail --source people_daily --reason waiting_auth
-& $py -m newscollector retry --plan $plan --stage index --source people_daily --reason waiting_auth
+$py = ".\.venv\Scripts\python.exe"
+$plan = "rider-four-newspapers-2020-2026"
 & $py -m newscollector resume --plan $plan --source people_daily --cdp-url http://127.0.0.1:9222
 ```
+
+`run`、`resume` 和 `auth-check` 在交互终端传入 `--cdp-url` 时默认启用 `--wait-for-human`。受限时在置前的同一标签页手动验证或登录，确认目标正文或检索结果显示后，回终端按 Enter。程序只读当前 DOM，不刷新。采集中若仍受限或核验失败，会提示原因并继续等待，通过后复用该页采下一篇。其他报纸继续运行。
+
+输入 `q` 后回车只暂停人民日报，Ctrl+C 安全停止全部来源。非交互输入或 `--no-wait-for-human` 会保留受限页并记录认证断点。以上为离线模拟验证结果，真实站点操作待授权用户执行。
 
 2. **光明日报“送餐员”第 6 页**。保留前 5 页和原始断点。`2003-05-30- 00:00:00` 按 2003 年 5 月 30 日判断范围，9 条均在窗口外时正常结束。入库记录保留原始日期，无法解析的记录单独标为 `needs_review`，可在 `attempts` 查看 `InvalidDate`。
 

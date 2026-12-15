@@ -506,7 +506,11 @@ async def _articles(repo, pid, source, adapter, execution, stop, limit, stats, d
                     return False
                 attempted = True
                 if isinstance(adapter, PeopleDailyAdapter):
-                    result = await adapter.resolve_detail(record, index_url=row["detail_url"])
+                    async def verify_before_archive(detail):
+                        return await verify_detail_history(repo, cfg, adapter, record, row, detail)
+
+                    result = await adapter.resolve_detail(record, index_url=row["detail_url"],
+                                                          verify_history=verify_before_archive)
                 else:
                     result = await adapter.resolve_detail(record)
                 if retries.fatal():
@@ -599,7 +603,7 @@ async def _articles(repo, pid, source, adapter, execution, stop, limit, stats, d
     if not verify_only:
         workers = 1 if isinstance(adapter, PeopleDailyAdapter) else cfg.scheduler.workers(source)
         more = await pool("detail", retries.ready(pid, source, "detail"), workers, detail)
-    if stop.is_set():
+    if stop.is_set() or (source == "people_daily" and "auth_diagnostic" in stats):
         return
     # Resolutions reserve capacity only until the deduplicated fetch queue is ready.
     resolved = 0
@@ -618,7 +622,7 @@ async def _articles(repo, pid, source, adapter, execution, stop, limit, stats, d
 
 async def run_plan(repo, cfg, plan_id, *, sources=None, resume=False, stop_event=None,
                    max_pages=None, max_articles=None, cdp_url=None, adapter_factory=None,
-                   downloader_transport=None, clock=utc_now, sleep=asyncio.sleep, config_path=None):
+                   downloader_transport=None, clock=utc_now, sleep=asyncio.sleep, config_path=None, human_waiter=None):
     """Run under the caller's SingleInstanceLock, including recovery and execution audit."""
     selected = repo.plan_sources(plan_id, sources)
     if not selected or "ringdata" in selected:
@@ -685,6 +689,9 @@ async def run_plan(repo, cfg, plan_id, *, sources=None, resume=False, stop_event
                 if isinstance(adapter, PeopleDailyAdapter):
                     adapter.abort_check = retries.fatal
                     adapter.defer_detail_archive = True
+                    if human_waiter is not None:
+                        adapter.human_waiter = human_waiter
+                    adapter.stop_event = stop
                 if hasattr(adapter, "__aenter__"):
                     adapter = await stack.enter_async_context(adapter)
                 elif hasattr(adapter, "aclose"):

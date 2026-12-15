@@ -13,7 +13,7 @@
 | `cdp_connect_failed` | 端口不通、连接失败或无上下文 | 检查独立 Chrome 和端口。这时可能没有新标签页 |
 | `access_denied` | 403、拒绝访问、无权访问或账号受限页 | 停止请求，先联系机构或平台核实账号授权 |
 
-验证码表单中附带的账号风险提醒仍按验证码处理。408、418、429 和 5xx 沿用瞬时错误退避策略。认证异常在归档前中止，已提交页和正文不回滚。人民日报不会在当前轮自动反复验证，其他报纸继续独立运行。终端标准错误显示中文提示，标准输出的 JSON 可读 `auth_diagnostics`。诊断中的安全地址指向原请求，便于复核，页面重定向后的敏感地址不会作为检查链接输出。不要分享 Cookie、令牌或完整浏览器会话。
+验证码表单中附带的账号风险提醒仍按验证码处理。429、503 带有明确验证码、登录墙或拒绝访问证据时暂停等待人工处理。普通 429、503 及其他瞬时错误仍按原策略退避。认证异常在归档前中止，已提交页和正文不回滚。人民日报不会在当前轮自动反复验证，其他报纸继续独立运行。终端标准错误显示中文提示，标准输出的 JSON 可读 `auth_diagnostics`。诊断中的安全地址指向原请求，便于复核，页面重定向后的敏感地址不会作为检查链接输出。不要分享 Cookie、令牌或完整浏览器会话。
 
 ## Windows VS Code 操作
 
@@ -49,40 +49,44 @@ $cdp = "http://127.0.0.1:9222"
 
 在独立窗口登录并手动完成网站要求的验证，确认能正常阅读授权范围内的目标文章。保持窗口打开，勿把本机 CDP 端口对外开放。如果已有保留页，直接在该页处理。若启动命令保持前台运行，可在另一个终端重设以上四个变量后继续。
 
-### 2. 只检查一页
+### 2. 同一进程内续跑
 
-```powershell
-& $py -m newscollector auth-check --config $cfg --plan $plan --source people_daily --cdp-url $cdp --json
-$LASTEXITCODE
-```
-
-依次选择计划内首条待认证详情、待采详情、待认证或待采索引窗口。索引按已保存页号检查。每次只发起一次页面导航，浏览器本身可能加载子资源或遵循重定向。检查不归档，也不推进页码。只读检查同样使用单实例锁，避免与采集同时操作 Chrome。
-
-- `waiting_auth` 或 `unconfirmed` 退出码为 1。保持原任务状态。前者按上表处理，后者需核对页面结构、文章身份或瞬时错误。不要循环调用。
-- `no_pending` 表示没有待检目标，无须复核，没有发出请求。
-- `accessible` 退出码为 0。该详情通过正文和身份校验，或该检索页通过分页与记录校验。一次成功仅覆盖受检页，其他年份和版面仍可能受限。
-
-### 3. 精准恢复人民日报
-
-仅在上一步返回 `accessible` 后执行。分别重置该报两个阶段的 `waiting_auth`，保留已验收正文、既有命中、页码和其他状态。先用小预算观察，再按授权频率继续。
-
-```powershell
-& $py -m newscollector retry --config $cfg --plan $plan --source people_daily --stage detail --reason waiting_auth
-& $py -m newscollector retry --config $cfg --plan $plan --source people_daily --stage index --reason waiting_auth
-& $py -m newscollector resume --config $cfg --plan $plan --source people_daily --cdp-url $cdp --max-pages 1 --max-articles 1
-```
-
-也可在第 2 步直接使用以下命令替代只读检查和两条 retry。仅在本次检查成功时才会在同一事务中重置两阶段。
-
-```powershell
-& $py -m newscollector auth-check --config $cfg --plan $plan --source people_daily --cdp-url $cdp --reset-on-ok --json
-```
-
-确认允许继续后执行下列命令。不要在采集标签页中切换页面。在运行采集的终端按一次 Ctrl+C，等待当前操作结束、断点保存及进程退出。不要强制关闭进程或删除 WAL、锁文件及归档。再执行同一条 resume 可续跑。
+若已有 `waiting_auth` 断点，先执行第 3 步。否则直接运行下列命令。
 
 ```powershell
 & $py -m newscollector resume --config $cfg --plan $plan --source people_daily --cdp-url $cdp
 ```
+
+- `run`、`resume`、`auth-check` 在交互终端传入 `--cdp-url` 时默认启用 `--wait-for-human`。非 TTY 或显式 `--no-wait-for-human` 时不等键盘输入。Cookie 模式和 CDP 连接失败时也无法原页等待。
+- 在置前的采集标签页完成验证或登录。待目标正文或检索页显示后，回终端按 Enter。程序只读当前 DOM，不刷新、不重新请求。若仍有可见认证遮罩或正文仍在加载，程序继续等待。收到 401/403 后，须观察到页面从受限或未加载状态变为可核验的目标页。仅修改注释、隐藏元素或已加载页面的页脚不能确认恢复。
+- 即使提交后地址仍为 `/member/validateCode`，程序也会按当前任务核验。详情须通过正文和身份检查，短讯同样适用。检索页须能从地址、有效表单字段或可见查询摘要确认原关键词及起止日期。页面参数、分页和结果链接中的查询不得冲突。零结果同样需要核验。若提示无法确认，请在同一标签页返回原检索结果后再按 Enter。
+- 正式采集中，若出现 `template_miss`、`title_mismatch` 等提示，先确认目标页已正确显示再按 Enter。未通过的人工恢复页不归档。核验通过后，同一标签页继续下一篇。等待期间其他三报可继续采集。
+- `q` 加回车只暂停人民日报，Ctrl+C 通知全部来源安全停止。等待进程保存断点，勿强制关闭。若拒绝访问持续存在，请先核实授权。
+
+### 3. 恢复已有的 waiting_auth
+
+仅在采集已停止且需要重置历史认证断点时执行。只读复核时只执行第一行并去掉 `--reset-on-ok`，不执行续跑分支。采集中正在等待按键时，直接按第 2 步操作。
+
+```powershell
+$check = & $py -m newscollector auth-check --config $cfg --plan $plan --source people_daily --cdp-url $cdp --reset-on-ok --json | ConvertFrom-Json
+if ($LASTEXITCODE -eq 0 -and $check.status -eq 'accessible') {
+    & $py -m newscollector resume --config $cfg --plan $plan --source people_daily --cdp-url $cdp
+} elseif ($check.status -eq 'no_pending') {
+    Write-Host '没有待检目标，未自动续跑。'
+}
+```
+
+`auth-check` 只导航一次，不归档、不推进页码。按 Enter 后读取原标签页。仍受限时继续等待，选择退出则返回 `waiting_auth`。页面已开放但身份不符时返回 `unconfirmed`。两者退出码均为 1，均不重置。若历史快照出现 `id_mismatch`，保留标签页供复查。没有待检目标时返回 `no_pending`，退出码也是 0，不自动续跑。
+
+| 输出字段 | 含义 |
+|---|---|
+| `page_accessible` | 当前页已通过验证码、登录和访问限制检查 |
+| `identity_verified` | 正文通过标题、日期、版次、独立 ID、本报归属与正文质量检查，或检索页通过分页与记录检查，人工恢复时还须匹配原查询。失败时查看 `quality_status`、`warnings` |
+| `batch_authorization` | `single_page_verified_only` 仅说明本次会话的受检页通过，后续批量访问仍可能要求验证 |
+
+仅前两项都为真时返回 `accessible`，显式指定 `--reset-on-ok` 才重置该报详情及索引的认证断点。
+
+定向测试 288 项通过（人民日报认证 217 项、O1 稳定性与重试 71 项），耗时 35.59 秒。全量离线测试 1,268 项通过，0 失败，耗时 121.61 秒。两次运行各有 1 条 urllib3 警告，提示未安装可选依赖 PySocks。验证使用模拟 Chrome、模拟终端及临时 SQLite，未连接真实站点或核实账号权限。
 
 ### 4. 其他三报与四报续跑
 
