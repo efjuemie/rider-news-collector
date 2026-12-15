@@ -441,13 +441,22 @@ def add_keywords(plan: str = typer.Option(...), keyword: list[str] = typer.Optio
 
 def _show_auth(info):
     reason = info["auth_reason"]
-    label, action = {
+    labels = {
         "waiting_auth": ("认证原因待复核", "请在独立 Chrome 中检查登录与访问权限。"),
         "captcha_required": ("验证码拦截", "请在 Chrome 标签页中手动完成验证。"),
         "login_expired": ("登录失效", "请在独立 Chrome 中手动登录。"),
         "cdp_connect_failed": ("CDP 连接失败", "请检查独立 Chrome 和 CDP 端口。"),
         "access_denied": ("服务器拒绝访问", "请停止采集并联系授权方确认账号权限。"),
-    }[reason]
+    }
+    if info.get("source", "people_daily") != "people_daily":
+        label, action = labels.get(reason, labels["waiting_auth"])
+        field = "检索词" if info["stage"] == "index" else "文章标题"
+        detail = f"详情  {info['detail']}\n" if info.get("detail") else ""
+        typer.echo(f"【{info['source']} 已暂停】{label} ({reason})\n{field}  {info['article_title']}\n"
+                   f"检查地址  {info['inspect_url'] or '无安全地址'}\n{detail}{action}\n仅在复核通过后依次执行\n"
+                   + "\n".join(info["resume_commands"]), err=True)
+        return
+    label, action = labels[reason]
     field = "文章标题" if info["stage"] == "detail" else "检索词"
     typer.echo(f"【人民日报已暂停】{label} ({reason})\n{field}  {info['article_title']}\n"
                f"检查地址  {info['inspect_url'] or '无安全地址'}\n{action}\n"

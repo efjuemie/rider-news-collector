@@ -10,7 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .fetch.encoding import Decoded, decode_archived
-from .index.importer import has_credentials
+from .index.importer import has_embedded_sensitive_url
 
 _publish_lock = threading.Lock()
 # asyncio.to_thread copies the collection context, including for adapter-owned archives.
@@ -75,7 +75,7 @@ class HtmlArchive:
         except ValueError:
             # Preserve malformed transport evidence when HTTP decoding fails.
             body = data
-        if has_credentials(body.decode("utf-8", errors="replace")):
+        if has_embedded_sensitive_url(body.decode("utf-8", errors="replace")):
             raise ValueError("Sensitive URL in response")
         digest = hashlib.sha256(data).hexdigest()
         if not re.fullmatch(r"[a-z0-9_-]{1,32}", coding):

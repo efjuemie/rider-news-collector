@@ -3,6 +3,7 @@ import errno
 import hashlib
 import json
 import random
+import re
 import signal
 import socket
 import sqlite3
@@ -186,6 +187,72 @@ def auth_diagnostic(exc, stage, title, url, commands):
                 article_title=safe_diagnostic(title or exc.article_title),
                 inspect_url=inspect,
                 detail=safe_diagnostic(str(exc))[:500], **commands)
+
+
+def _web_auth_diagnostic(repo, pid, source, search_url, config, cdp_url=None):
+    row = repo.db.execute(repo.tasks + """
+        SELECT p.name,t.stage,w.window_id,w.next_page_no,coalesce(w.keyword,i.title_raw) AS title,
+            coalesce(u.original_url,d.scoped_url) AS url,coalesce(t.error_msg,a.error_msg) AS error,
+            coalesce(t.status_code,a.status_code) AS code
+        FROM tasks t JOIN plans p ON p.plan_id=?1
+        LEFT JOIN windows w ON t.stage='index' AND w.window_id=t.ref_id
+        LEFT JOIN details d ON t.stage='detail' AND d.index_pk=t.ref_id
+        LEFT JOIN url_targets u ON t.stage='fetch' AND u.target_id=t.ref_id
+        LEFT JOIN targets f ON f.target_id=u.target_id AND f.source_id=t.source_id
+        LEFT JOIN items i ON i.index_pk=coalesce(d.index_pk,f.index_pk)
+        LEFT JOIN attempts a ON a.attempt_id=(SELECT max(attempt_id) FROM attempts
+            WHERE stage=t.stage AND ref_id=t.ref_id)
+        WHERE t.source_id=?2 AND t.status='waiting_auth' AND t.stage IN ('index','detail','fetch')
+        ORDER BY a.attempt_id DESC,t.ref_id LIMIT 1""", (pid, source)).fetchone()
+    if not row:
+        return
+
+    stage = row["stage"]
+    url = search_url if stage == "index" else row["url"]
+    inspect = None
+    if valid_url(url) and not has_credentials(url):
+        inspect = urlsplit(url)._replace(query="", fragment="").geturl()
+    error = row["error"] or "waiting_auth"
+    code = row["code"]
+    if not code and (match := re.search(r"\bHTTP\s+([1-5]\d\d)\b", error)):
+        code = int(match[1])
+    reason = error.partition(":")[0]
+    if reason not in ("captcha_required", "login_expired", "access_denied", "cdp_connect_failed"):
+        if re.search(r"captcha|验证码|人机验证", error, re.I):
+            reason = "captcha_required"
+        elif code == 401 or re.search(r"login|登录", error, re.I):
+            reason = "login_expired"
+        else:
+            reason = "access_denied" if code == 403 else "waiting_auth"
+
+    def clean(value):
+        if value and re.search(r"(?:\d{1,3}\.){3}\d{1,3}|(?:[a-f0-9]{0,4}:){2,}|cookie|token|bearer", value, re.I):
+            return "Sensitive diagnostic omitted"
+        return safe_diagnostic(value)
+
+    def quote(value):
+        return "'" + safe_diagnostic(str(value)).replace("'", "''") + "'"
+
+    common = f" --plan {quote(row['name'])} --source {source}"
+    suffix = " --config " + quote(config) if config else ""
+    browser = ""
+    if cdp_url and not has_credentials(cdp_url):
+        try:
+            parts = urlsplit(cdp_url)
+            host, port = parts.hostname, parts.port
+        except ValueError:
+            host = None
+        if host and parts.scheme in ("http", "https", "ws", "wss"):
+            host = f"[{host}]" if ":" in host else host
+            authority = host if port is None else f"{host}:{port}"
+            if valid_url("http://" + authority):
+                browser = " --cdp-url " + quote(f"{parts.scheme}://{authority}")
+    commands = [f"python -m newscollector retry{common} --stage {stage} --reason waiting_auth{suffix}",
+                f"python -m newscollector resume{common}{suffix}{browser}"]
+    return dict(source=source, stage=stage, auth_reason=reason, status_code=code,
+                article_title=clean(row["title"]), detail=clean(error)[:500],
+                inspect_url=inspect, window_id=row["window_id"], page_no=row["next_page_no"],
+                check_command=None, resume_commands=commands)
 
 
 def _waiting_diagnostic(repo, pid, search_url, commands):
@@ -774,6 +841,11 @@ async def run_plan(repo, cfg, plan_id, *, sources=None, resume=False, stop_event
                     await _wait(stop, sleep, delay)
                 if source == "people_daily" and blocks and "auth_diagnostic" not in counts:
                     info = _waiting_diagnostic(repo, plan_id, search_url, retries.auth_commands)
+                    if info:
+                        counts["auth_diagnostic"] = info
+                elif source != "people_daily" and retries.auth_endpoints:
+                    info = _web_auth_diagnostic(repo, plan_id, source, search_url, config_path,
+                                                options.get("cdp_url"))
                     if info:
                         counts["auth_diagnostic"] = info
                 if len(selected) > 1:

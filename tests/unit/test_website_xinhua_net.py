@@ -7,12 +7,14 @@ from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 from urllib.parse import quote
 
 import httpx
 import pytest
+from typer.testing import CliRunner
 
+from newscollector import cli
 from newscollector.config import load_config
 from newscollector.db.repository import Repository
 from newscollector.index.base import PaginationDrift
@@ -38,6 +40,7 @@ def search(page="p1"):
 MODERN = fixture("article_2026_modern.html")
 LEGACY = fixture("article_2020_legacy.html")
 FIRST = search()["content"]["results"][0]
+FULL_ID = search("suffixed")["contentId"]
 
 
 @pytest.fixture
@@ -139,6 +142,36 @@ async def test_cdp(cfg, monkeypatch):
     goto.assert_awaited_once_with(f"https://so.news.cn/#search/0/{quote(WINDOW.keyword)}/1/0",
                                   wait_until="domcontentloaded")
     page.close.assert_awaited_once()
+
+
+async def test_resume_cdp_url(cfg, db):
+    pid = db.create_plan("cdp", cfg, [WINDOW])
+    result = await run_plan(db, cfg, pid, cdp_url=CDP + "/path?jwt=synthetic",
+                            **offline(cfg, lambda _: httpx.Response(403)))
+    info, = result["auth_diagnostics"]
+    assert info["resume_commands"][-1].endswith(f" --cdp-url '{CDP}'")
+
+
+async def test_cdp_pagination(cfg, monkeypatch):
+    monkeypatch.setattr(xinhua_net, "verify_cdp", Mock())
+    route = f"https://so.news.cn/#search/0/{quote(WINDOW.keyword)}"
+    page = SimpleNamespace(url="https://so.news.cn.example.org/", goto=AsyncMock())
+
+    @asynccontextmanager
+    async def expect_response(predicate):
+        if page.url.startswith(route):
+            page.goto.assert_awaited_once_with("about:blank")
+        response = SimpleNamespace(status=200, headers={}, body=AsyncMock(return_value=b"{}"))
+        yield SimpleNamespace(value=AsyncMock(return_value=response)())
+
+    page.expect_response = expect_response
+    async with XinhuaNetAdapter(config=cfg, cdp_url=CDP, page=page) as adapter:
+        for number in ("1", "2"):
+            await adapter._capture(dict(keyword=WINDOW.keyword, curPage=number), probe=True)
+            page.url = f"{route}/{number}/0"
+            expected = [call("about:blank")] if number == "2" else []
+            assert page.goto.await_args_list == [*expected, call(page.url, wait_until="domcontentloaded")]
+            page.goto.reset_mock()
 
 
 @pytest.mark.parametrize("bad", [dict(url=" "), dict(pubtime="2026-02-30"), dict(title=""), dict(contentId=0)])
@@ -256,6 +289,89 @@ def test_articles(cfg, item, body, source):
     assert parsed.parser_version.endswith("+xinhua_net") and parsed.source_raw == source
     assert parsed.published_at_raw.startswith(record.date_raw)
     assert len(parsed.paragraphs) == 2 and parsed.paragraphs[0].startswith("“他说：‘下雨天，")
+
+
+def test_suffixed_content_id(cfg):
+    adapter = get_adapter(SITE, config=cfg)
+    record = adapter._record(dict(FIRST, contentId=FULL_ID))[1]
+    assert record.provider_id == FULL_ID
+    for meta in (FIRST["contentId"], FULL_ID.upper(), f"  {FULL_ID}  "):
+        body = MODERN.replace(FIRST["contentId"], meta)
+        assert adapter.parse_article_html(body, record.original_url, record=record).quality_status == "accepted"
+    for bad in (FULL_ID.replace(FIRST["contentId"][8:], "a" * 32), FIRST["contentId"] + "_abc", FULL_ID + "_extra"):
+        parsed = adapter.parse_article_html(MODERN, record.original_url, record=replace(record, provider_id=bad))
+        assert parsed.quality_status == "needs_review" and "article_id_mismatch" in parsed.quality_warnings
+    legacy = adapter._record(search("p2")["content"]["results"][0])[1]
+    parsed = adapter.parse_article_html(LEGACY, legacy.original_url.replace("1123456789", "222"), record=legacy)
+    assert "article_id_mismatch" in parsed.quality_warnings
+
+
+def test_syndicated_content_id(cfg):
+    adapter = get_adapter(SITE, config=cfg)
+    slot = "2026121545b8269ffe5c47c4beabc1615bd17188_c4184bb15b3b467fb64fc2be4bdbb556"
+    record = adapter._record(dict(FIRST, contentId=slot + "_1"))[1]
+    assert record.provider_id == slot + "_1"
+    url = record.original_url
+    assert adapter.parse_article_html(MODERN, url, record=record).quality_status == "accepted"
+    other = url.replace(FIRST["contentId"][8:], "a" * 32)
+    missing = "https://www.news.cn/other.html"
+    legacy_url = "https://www.news.cn/c_" + "1" * 32 + ".htm"
+    for item, link, body in [
+        (replace(record, original_url=legacy_url), legacy_url, MODERN.replace(FIRST["contentId"], "1" * 32)),
+        (replace(record, provider_id="20269999" + slot[8:] + "_1"), url, MODERN),
+        (replace(record, provider_id="20261130" + slot[8:] + "_1"), url, MODERN),
+        (replace(record, original_url="https://www.news.cn/c_12345.htm"),
+         "https://www.news.cn/c_12345.htm", MODERN.replace(FIRST["contentId"], "12345")),
+        (record, url, MODERN.replace('name="contentid"', 'name="other"')),
+        (record, url, MODERN.replace(FIRST["contentId"], "a" * 32)),
+        (replace(record, original_url=other), url, MODERN),
+        (replace(record, original_url=missing), url, MODERN),
+        (replace(record, original_url=None, detail_url=url), url, MODERN),
+        (record, other, MODERN),
+        (record, missing, MODERN),
+        (replace(record, provider_id=slot + "_0"), url, MODERN),
+        (replace(record, provider_id=slot + "_extra"), url, MODERN),
+        (replace(record, provider_id=slot + "_abc"), url, MODERN),
+    ]:
+        parsed = adapter.parse_article_html(body, link, record=item)
+        assert parsed.quality_status == "needs_review" and "article_id_mismatch" in parsed.quality_warnings
+
+
+def test_syndicated_id_date_disagrees_with_index_and_publication(cfg):
+    adapter = get_adapter(SITE, config=cfg)
+    slot = "2026112945b8269ffe5c47c4beabc1615bd17188_c4184bb15b3b467fb64fc2be4bdbb556_1"
+    record = adapter._record(dict(FIRST, contentId=slot))[1]
+    url = record.original_url.replace("/20261215/", "/20261129/")
+    record = replace(record, original_url=url, date_raw="2026-11-30")
+    body = MODERN.replace("20261215", "20261129").replace("2026-12-15", "2026-11-30")
+    body = body.replace("2026 12/15", "2026 11/30")
+    parsed = adapter.parse_article_html(body, url, record=record)
+    assert parsed.quality_status == "needs_review"
+    assert "article_id_mismatch" in parsed.quality_warnings
+
+
+async def test_reparse_suffixed_content_id(cfg, db, monkeypatch):
+    data = search()
+    data["content"].update(resultCount=1, pageCount=1, results=[dict(FIRST, contentId=FULL_ID)])
+
+    def handler(req):
+        return httpx.Response(200, json=data) if req.url.host == "so.news.cn" else httpx.Response(200, text=MODERN)
+
+    pid = db.create_plan("historical", cfg, [WINDOW])
+    with monkeypatch.context() as old:
+        old.setattr(xinhua_net, "_comparable_id", xinhua_net._native_id)
+        await run_plan(db, cfg, pid, **offline(cfg, handler))
+    query = """SELECT article_id,parser_version,provider_id,quality_status,verify_status
+               FROM articles JOIN record_targets USING(target_id) JOIN index_records USING(index_pk)"""
+    before, = db.db.execute(query)
+    assert tuple(before[2:]) == (FULL_ID, "needs_review", "needs_review")
+    monkeypatch.setattr(cli, "load_config", lambda path: cfg)
+    for _ in range(2):
+        result = CliRunner().invoke(cli.app, ["reparse", "--source", SITE])
+        assert result.exit_code == 0, result.exception
+        after, = db.db.execute(query)
+        assert after[:] == (*before[:3], "accepted", "accepted")
+        assert db.db.execute("SELECT count(*) FROM query_hits").fetchone()[0] == 1
 
 
 def test_identity(cfg):

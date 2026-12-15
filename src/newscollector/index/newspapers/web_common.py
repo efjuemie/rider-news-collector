@@ -174,12 +174,15 @@ class WebNewsAdapter:
         return validate_official_url(url, self.settings["allowed_domains"],
                                      exact_hosts=self.settings.get("exact_hosts", ()))
 
-    async def search_request(self, method, *, probe=False, **kwargs):
+    def _search_headers(self):
+        return {"Accept-Encoding": "identity"}
+
+    async def search_request(self, method, *, probe=False, url=None, **kwargs):
         if (self.stop_event and self.stop_event.is_set()) or (self.abort_check and self.abort_check()):
             raise asyncio.CancelledError
         if self.client is None:
-            self.client = httpx.AsyncClient(transport=self.transport, headers={"Accept-Encoding": "identity"})
-        response = await self.client.request(method, self.settings["search_url"], **kwargs)
+            self.client = httpx.AsyncClient(transport=self.transport, headers=self._search_headers())
+        response = await self.client.request(method, url or self.settings["search_url"], **kwargs)
         if not probe:
             archive = HtmlArchive(self.config.paths.html_dir / "index")
             await asyncio.to_thread(archive.write_bytes, response.content)

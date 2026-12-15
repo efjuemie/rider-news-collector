@@ -19,6 +19,8 @@ from .base import SourceCapabilities
 from .web_common import (WebNewsAdapter, WebPage, detect_restriction, extract_iso_date,
                          stable_provider_id, strip_html_tags, verify_web_article)
 
+_SYNDICATED_ID = re.compile(r"^20\d{6}[0-9a-f]{32}_[0-9a-f]{32}_[1-9]\d*$", re.I)
+
 
 def classify_xinhua_provenance(publisher_raw, original_source):
     for value in (original_source, publisher_raw):
@@ -37,10 +39,35 @@ def _native_id(value):
     return re.sub(r"^20\d{6}(?=[0-9a-f]{32}$)", "", str(value).strip(), flags=re.I).lower()
 
 
+def _comparable_id(value):
+    # Search may append a second hash that is absent from article URLs and metadata.
+    match = re.fullmatch(r"(?:20\d{6})?([0-9a-f]{32})(?:_[0-9a-f]{32})?", str(value).strip(), re.I)
+    return match[1].lower() if match else _native_id(value)
+
+
 def _url_id(url):
     path = urlsplit(url).path
     match = re.search(r"/20\d{6}/([0-9a-f]{32})/c\.html$|/c_(\d+)\.html?$", path, re.I)
     return (match[1] or match[2]).lower() if match else None
+
+
+def _syndicated_date_matches(record, url, actual):
+    pid = str(record.provider_id).strip()
+    if not _SYNDICATED_ID.fullmatch(pid):
+        return False
+    try:
+        day = date(int(pid[:4]), int(pid[4:6]), int(pid[6:8]))
+    except ValueError:
+        return False
+    for link in (record.original_url or "", url):
+        path = urlsplit(link).path
+        # A legacy c_<number>.htm ID can also have exactly 32 digits.
+        if not path.lower().endswith("/c.html"):
+            return False
+        match = re.search(r"/(20\d{6})/", path)
+        if not match or match[1] != pid[:8]:
+            return False
+    return day.isoformat() == extract_iso_date(record.date_raw) == actual
 
 
 def _header(root, name):
@@ -160,6 +187,10 @@ class XinhuaNetAdapter(WebNewsAdapter):
                     and all(query.get(k) == [v] for k, v in params.items()))
 
         route = f"https://so.news.cn/#search/0/{quote(params['keyword'], safe='')}/{params['curPage']}/0"
+        # Hash-only navigation does not trigger a fresh getNews request.
+        current_url = getattr(self.page, "url", "") or ""
+        if (urlsplit(current_url).hostname or "").lower() == "so.news.cn":
+            await self.page.goto("about:blank")
         async with self.page.expect_response(matches) as event:
             await self.page.goto(route, wait_until="domcontentloaded")
         response = await event.value
@@ -299,12 +330,17 @@ class XinhuaNetAdapter(WebNewsAdapter):
         except (etree.ParserError, ValueError):
             root = html.Element("html")
         _metadata(root, parsed)
+        actual = extract_iso_date(parsed.published_at_raw)
         original = (record.original_url or record.detail_url) if record else None
         original_id, final_id = _url_id(original) if original else None, _url_id(url)
         ids = [key for key in (original_id, final_id) if key]
+        meta_ids = [_comparable_id(v) for v in root.xpath('/html/head/meta[@name="contentid"]/@content') if v.strip()]
         if record and record.provider_id and not str(record.provider_id).startswith(self.source_id + ":"):
-            ids.append(_native_id(record.provider_id))
-        meta_ids = [_native_id(v) for v in root.xpath('/html/head/meta[@name="contentid"]/@content') if v.strip()]
+            if not (re.fullmatch(r"[0-9a-f]{32}", original_id or "")
+                    and re.fullmatch(r"[0-9a-f]{32}", final_id or "")
+                    and _syndicated_date_matches(record, url, actual) and meta_ids
+                    and len({original_id, final_id, *meta_ids}) == 1):
+                ids.append(_comparable_id(record.provider_id))
         ids.extend(meta_ids)
         if original and final_id is None and urlsplit(original).path != urlsplit(url).path:
             parsed.quality_warnings.append("article_id_mismatch")
@@ -316,7 +352,6 @@ class XinhuaNetAdapter(WebNewsAdapter):
                            allowed_domains=self.settings["allowed_domains"], article_ids=ids,
                            summary=record.summary_raw if record else None)
         # Xinhua supplies local calendar dates, so even a one-day discrepancy matters.
-        actual = extract_iso_date(parsed.published_at_raw)
         if (record and actual and extract_iso_date(record.date_raw) != actual
                 and "date_mismatch" not in parsed.quality_warnings):
             parsed.quality_warnings.append("date_mismatch")

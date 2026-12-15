@@ -88,13 +88,41 @@ $plan = 'rider-four-websites-2020-2026'
 
 ## 6. 按需恢复并导出
 
-以下是相互独立的恢复示例。仅在确认故障已解除时按失败阶段选一条 `retry`，然后回到第 4 步续跑对应站点。`reparse` 会重新解析该站已归档的快照，适用于解析规则修正后，无需联网。执行后再次审计。
+以下是针对第二阶段三站常见故障与本次修复后历史任务恢复的独立命令。执行前确认没有其他采集进程在写库；`reparse` 仅重解析本地归档快照，无需联网。
+
+### 6.1 本次三站故障修复后的历史任务恢复清单
+
+1. **新华网（`xinhua_net`）**：离线重解析已归档的历史快照（修复 `article_id_mismatch`，无需重新下载）：
+
+```powershell
+& $py -m newscollector reparse --config $cfg --plan $plan --source xinhua_net
+```
+
+2. **央视网（`cctv_web`）**：重置此前因内联 Cookie 脚本误报 `Sensitive URL in response` 而失败的 `fetch` 任务，然后续跑：
+
+```powershell
+& $py -m newscollector retry --config $cfg --plan $plan --source cctv_web --stage fetch --reason transient
+& $py -m newscollector resume --config $cfg --plan $plan --source cctv_web
+```
+
+3. **人民网（`people_cn`）**：重置此前因默认请求头触发创宇盾 403 而置为 `waiting_auth` 的索引窗口，然后续跑：
+
+```powershell
+& $py -m newscollector retry --config $cfg --plan $plan --source people_cn --stage index --reason waiting_auth
+& $py -m newscollector resume --config $cfg --plan $plan --source people_cn
+```
+
+4. **新华网（`xinhua_net`）后续正式续跑**：确认端口 `9232`（`.local\websites-chrome-profile`）隔离 Chrome 正在运行后，再按第 4 节命令执行 `resume --source xinhua_net --cdp-url http://127.0.0.1:9232`。
+
+### 6.2 通用按需恢复示例
 
 ```powershell
 & $py -m newscollector retry --config $cfg --plan $plan --source people_cn --stage index --reason transient
 & $py -m newscollector retry --config $cfg --plan $plan --source people_cn --stage fetch --reason transient
 & $py -m newscollector reparse --config $cfg --plan $plan --source people_cn
 ```
+
+### 6.3 正式导出与核对
 
 正式导出使用新目录。保留配置 `export.default_carrier=all`，省略 `--carrier`，所有通过核验的网站正文都会纳入。核对 `manifest.json` 中 `carrier_filter` 为 `all`，`counts.articles` 为 Parquet 行数，`unique_targets` 为其中唯一目标数。一个目标关联多个已核验索引时，行数可以更大。审计 CSV 保留全部载体。
 
@@ -106,7 +134,7 @@ Get-Content -LiteralPath "$out/manifest.json" -Raw -Encoding UTF8 | ConvertFrom-
 
 ## 故障排查
 
-- **HTTP 403/429、验证码或访问限制**　暂停受限站，遵守站点等待提示。连续两次定位失败就停止，保留脱敏诊断，不循环请求或绕过验证。新华网曾返回 403，需先人工确认可见会话正常。
+- **HTTP 403/429、创宇盾 CloudWAF、验证码或访问限制**　人民网偶发创宇盾 `cli_ip` 瞬态 403（“请稍后重试”）会自动进入 `retry_wait`（默认 15 秒冷却）并在续跑时恢复；若遇到硬拦截（如 `rule_id=80001`）或验证码，程序会停在 `waiting_auth` 并输出非空脱敏 `auth_diagnostics` 及恢复命令，此时暂停受限站，切勿绕过验证。新华网若出现 403 或空壳，需先人工确认 9232 可见会话正常。
 - **`partial_capacity`**　检索可达范围不足。检查 `window_audit.csv` 的日期边界和 `error_msg`，记录最早可达日期。不能把截断窗口计为成功或零命中。
 - **`needs_review`**　对照 `crawl_failures.csv`、原始快照、标题数字、稿头日期与最终链接。摘要、视频简介和图注不能充当正文。
 - **9232 被占用或 profile 不符**　停止连接，核对是否为本项目的隔离窗口。保留 9222 和第一阶段会话，不强制结束其他 Chrome 进程。

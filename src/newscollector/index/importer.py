@@ -98,6 +98,23 @@ def has_credentials(value):
     return False
 
 
+_SCRIPT = re.compile(r"(<script\b[^>]*>)(.*?)(</script>)", re.I | re.S)
+# Consume comments and quoted literals as whole tokens, including escaped quotes.
+JS_NONCODE = (r"""//[^\r\n]*|/\*[\s\S]*?(?:\*/|\Z)|"""
+              r""""(?:\\[\s\S]|[^"\\])*(?:"|\Z)|'(?:\\[\s\S]|[^'\\])*(?:'|\Z)|"""
+              r"""\x60(?:\\[\s\S]|[^\x60\\])*(?:\x60|\Z)""")
+_COOKIE = re.compile(JS_NONCODE + r"""|(?P<separator>(?:^|(?<=["')}\s;]));\s*)"""
+                     r"""(?:window\.)?document\.cookie\s*=(?=\s*["'])""")
+
+
+def has_embedded_sensitive_url(text):
+    def mask_assignment(script):
+        body = _COOKIE.sub(lambda m: m["separator"] + " " if m["separator"] else m[0], script[2])
+        return script[1] + body + script[3]
+
+    return has_credentials(_SCRIPT.sub(mask_assignment, text))
+
+
 def safe_inspect_url(value):
     return value if valid_url(value) and business_params(urlsplit(value)) else None
 

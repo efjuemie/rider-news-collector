@@ -10,6 +10,7 @@ from urllib.parse import quote
 import httpx
 import pytest
 
+from newscollector.archive import HtmlArchive
 from newscollector.config import load_config
 from newscollector.db.repository import Repository
 from newscollector.index.base import IndexRecordInput, PaginationDrift
@@ -304,6 +305,66 @@ def test_source(name, expected):
 
 def parse(cfg, text=TEXT, url=URL, record=RECORD):
     return CctvWebAdapter(config=cfg).parse_article_html(text, url, record=record)
+
+
+def test_archive_inline_cookie(cfg, tmp_path):
+    script = fixture("inline_cookie")
+    body = TEXT.replace("</head>", script + "</head>").encode()
+    assert b"synthetic" in body and len(body) <= 10240
+    archive = HtmlArchive(tmp_path)
+    saved = archive.read_bytes(archive.write_bytes(body))
+    assert saved == body
+    parsed = parse(cfg, saved.decode())
+    assert parsed.quality_status == "accepted" and parsed.paragraphs == parse(cfg).paragraphs
+
+
+def test_archive_contentdate(cfg, tmp_path):
+    body = fixture("2026_contentdate").encode()
+    assert b"synthetic" in body and len(body) <= 10240
+    archive = HtmlArchive(tmp_path)
+    saved = archive.read_bytes(archive.write_bytes(body))
+    assert saved == body
+    parsed = parse(cfg, saved.decode())
+    assert parsed.quality_status == "accepted" and parsed.template_id == "cctv_web_modern"
+    assert parsed.paragraphs == [
+        "央视网消息：社区新增12处骑手驿站。骑手小李说：“送完午高峰的订单，我能在这里喝口热水，歇歇脚。”",
+        "驿站的开放时间由社区工作人员和骑手协商确定。每天晚上，志愿者会检查饮水设备，补充常用物品。",
+    ]
+    assert "噪声" not in parsed.body_text and "责任编辑" not in parsed.body_text
+
+
+@pytest.mark.parametrize("wrapper", [
+    "<script>/*\n{}\n*/</script>", "<script>// {}</script>",
+    '<script type="text/plain">{}</script>', '<script src="other.js">{}</script>',
+    '<script hidden>{}</script>', '<script class="related">{}</script>',
+    "<template><script>{}</script></template>", "<aside><script>{}</script></aside>",
+    "<script>const other = ` ;{} `;</script>",
+])
+def test_inactive_contentdate(cfg, wrapper):
+    text = fixture("2026_contentdate")
+    start = text.index('<script type="text/javascript">')
+    end = text.index("</script>", start)
+    assignment = text[text.index("var contentdate"):end].strip()
+    body = text[:start] + wrapper.format(assignment) + text[end + 9:]
+    assert parse(cfg, body).quality_status == "needs_review"
+
+
+def test_contentdate_double_quotes(cfg):
+    text = fixture("2026_contentdate").replace("= '", '= "').replace("';", '"')
+    text = text.replace("小李", r"小\u674e\x41\'\"\\")
+    assert """小李A'"\\说""" in parse(cfg, text).body_text
+
+
+def test_contentdate_preserves_existing_body(cfg):
+    text = TEXT.replace("</body>", "<script>var contentdate = '<p>其他正文</p>';</script></body>")
+    assert parse(cfg, text).paragraphs == parse(cfg).paragraphs
+
+
+@pytest.mark.parametrize("replacement", ["var unrelated", "// var contentdate"])
+def test_empty_content_area_without_assignment(cfg, replacement):
+    parsed = parse(cfg, fixture("2026_contentdate").replace("var contentdate", replacement))
+    assert parsed.quality_status == "needs_review"
+    assert {"video_only", "empty"} <= set(parsed.quality_warnings)
 
 
 def test_article(cfg):

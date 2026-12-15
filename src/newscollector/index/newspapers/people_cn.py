@@ -44,8 +44,73 @@ def classify_people_cn_provenance(publisher_raw, original_source, url, belongs_n
     return "people_cn_local" if belongs_name and belongs_name.endswith("频道") else "unknown_source"
 
 
+def _classify_waf(status_code, text, content_type, retry_after=None):
+    if status_code != 403 and text.lstrip().startswith(("{", "[")) and "html" not in content_type.lower():
+        return None
+    if re.search(r"验证码|滑动验证|安全验证|人机验证|captcha", text, re.I):
+        return "waiting_auth", f"captcha_required: HTTP {status_code}"
+    if re.search(r"登录|login|sign in", text, re.I):
+        return "waiting_auth", f"login_expired: HTTP {status_code}"
+    rule = re.search(r"""\brule_id["']?\s*[:=]\s*["']?([\w.-]+)""", text, re.I)
+    if (rule or re.search(r"疑似黑客攻击|创宇盾拦截", text)
+            or re.search(r"访问受限|访问已?被(?:限制|拒绝)|拒绝访问|禁止访问|access denied|forbidden", text, re.I)
+            or (re.search(r"Knownsec CloudWAF", text, re.I) and re.search(r"\bblocked\b", text, re.I))
+            or (status_code != 403 and detect_restriction(status_code, text, content_type) == "waiting_auth")):
+        suffix = f" rule_id={rule[1]}" if rule and rule[1].isdigit() else ""
+        return "waiting_auth", f"access_denied: cloudwaf{suffix} (HTTP {status_code})"
+    if (re.search(r"""error_403_type["']?\s*[:=]\s*["']cli_ip["']""", text, re.I)
+            or ("请稍后重试" in text and re.search(r"创宇盾|Knownsec CloudWAF|error_403", text, re.I))):
+        return "retry_wait", f"waf_rate_limit: cli_ip (HTTP {status_code})", retry_after or "15"
+
+
+def _restricted_page(response, number, payload=None):
+    code = response.status_code
+    content_type = response.headers.get("content-type", "")
+    retry_after = response.headers.get("Retry-After")
+    if waf := _classify_waf(code, response.text, content_type, retry_after):
+        status, message = waf[:2]
+        if status == "retry_wait":
+            retry_after = waf[2]
+    else:
+        status = detect_restriction(code, payload if isinstance(payload, (dict, list))
+                                    else response.text, content_type)
+        if not status:
+            return None
+        message = f"{status}: HTTP {code}"
+    return WebPage(number, [], status=status, error_msg=message,
+                   headers={"Retry-After": retry_after} if retry_after else {})
+
+
+def _provider_article_id(pid):
+    if match := re.fullmatch(r"[12]0000(\d{8})", pid):
+        return match[1]
+    return pid if pid.isdigit() else None
+
+
+def _meta_article_id(value):
+    match = re.fullmatch(r"(?:L_)?(\d+)", value)
+    return match[1] if match else None
+
+
 class PeopleCnAdapter(WebNewsAdapter):
     source_id = "people_cn"
+    _bootstrapped = False
+
+    def _search_headers(self):
+        return {
+            **super()._search_headers(),
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+        }
+
+    async def _ensure_session(self, *, probe=False):
+        if self.client is None or not self._bootstrapped:
+            self._bootstrapped = False
+            response = await self.search_request("GET", url="http://search.people.cn/s/", timeout=5, probe=probe)
+            if restricted := _restricted_page(response, 1):
+                return restricted
+            self._bootstrapped = True
 
     def allowed_url(self, url):
         return super().allowed_url(url) and urlsplit(url).hostname != "data.people.com.cn"
@@ -102,8 +167,13 @@ class PeopleCnAdapter(WebNewsAdapter):
         if number < 1 or state.get("keyword", keyword) != keyword:
             raise PaginationDrift("Invalid search cursor")
         cfg = self.settings
+        if self.transport is None:
+            if restricted := await self._ensure_session(probe=probe):
+                return replace(restricted, page_no=number)
         response = await self.search_request("POST", probe=probe, headers={
-            "Content-Type": "application/json", "Origin": "http://search.people.cn",
+            "Content-Type": "application/json;charset=UTF-8",
+            "Accept": "application/json, text/plain, */*",
+            "Origin": "http://search.people.cn",
             "Referer": "http://search.people.cn/s",
         }, json={
             "key": keyword, "page": number, "limit": cfg["page_size"], "hasTitle": True,
@@ -115,11 +185,8 @@ class PeopleCnAdapter(WebNewsAdapter):
             payload = response.json()
         except ValueError:
             payload = None
-        restriction = detect_restriction(response.status_code, payload if isinstance(payload, (dict, list))
-                                         else response.text, response.headers.get("content-type", ""))
-        if restriction:
-            return WebPage(number, [], status=restriction,
-                           headers={"Retry-After": response.headers.get("Retry-After", "")})
+        if restricted := _restricted_page(response, number, payload):
+            return restricted
         try:
             if str(payload["code"]) != "0":
                 return WebPage(number, [], status="needs_review", error_msg="Search API error")
@@ -177,10 +244,11 @@ class PeopleCnAdapter(WebNewsAdapter):
         for link in (url, original):
             if link and (match := re.search(r"/c\d+-(\d+)\.html$", urlsplit(link).path)):
                 ids.append(match[1])
-        if record and record.provider_id.isdigit():
-            ids.append(record.provider_id)
-        ids.extend(value.strip() for value in root.xpath('//meta[@name="contentid"]/@content')
-                   if value.strip().isdigit())
+        if record and (pid := _provider_article_id(record.provider_id)):
+            ids.append(pid)
+        for value in root.xpath('//meta[@name="contentid"]/@content'):
+            if content_id := _meta_article_id(value.strip()):
+                ids.append(content_id)
         markers = " ".join(root.xpath("//@class | //@id")).lower()
         video = re.search(r"video[-_]?(?:player|intro)|vplay|player[-_]?only", markers)
         gallery = re.search(r"(?:photo|pic)[-_]?slider|gallery|caption", markers)

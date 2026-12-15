@@ -1,16 +1,17 @@
 """Offline W1 checks. All HTTP responses are synthetic."""
+import asyncio
 import json
 import shutil
 from contextlib import closing
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
 import pytest
 from typer.testing import CliRunner
 
-from newscollector.cli import app
+from newscollector.cli import _show_auth, app
 from newscollector.config import load_config
 from newscollector.db.repository import Repository
 from newscollector.fetch.encoding import decode_html
@@ -104,7 +105,13 @@ async def test_pages(local):
         empty = await adapter.probe("zqxvkm987654不存在词", WINDOW)
     req = requests[0]
     assert req.method == "POST" and str(req.url) == "http://search.people.cn/search-platform/front/search"
-    assert req.headers["Origin"] == "http://search.people.cn" and req.headers["Referer"].endswith("/s")
+    assert req.headers["Origin"] == "http://search.people.cn"
+    assert req.headers["Referer"] == "http://search.people.cn/s"
+    assert "Chrome/131.0.0.0" in req.headers["User-Agent"]
+    assert req.headers["Accept-Encoding"] == "identity"
+    assert req.headers["Accept-Language"] == "zh-CN,zh;q=0.9"
+    assert req.headers["Content-Type"] == "application/json;charset=UTF-8"
+    assert req.headers["Accept"] == "application/json, text/plain, */*"
     assert json.loads(req.content) == dict(key=WINDOW.keyword, page=1, limit=10, hasTitle=True, hasContent=True,
                                             type=0, isFuzzy=False, sortType=0, belongsId=[],
                                             startTime=1735660800000, endTime=1738339199999)
@@ -113,6 +120,167 @@ async def test_pages(local):
     record = first.records[0]
     assert (record.title_raw, record.date_raw, record.original_url) == (TITLE, "2025-01-16", URL)
     assert record.summary_raw == "骑手说：“ＡＢＣ。”" and record.carrier == "website"
+
+
+@pytest.mark.parametrize("code,text", [
+    (403, '{"rule_id":"80001","error_403_type":"cli_ip","message":"请稍后重试"}'),
+    (200, (FIX / "people_cn_waf_rule80001.html").read_text("utf8")),
+])
+async def test_hard_block_precedes_rate_limit(local, code, text):
+    transport = httpx.MockTransport(lambda _: httpx.Response(code, text=text))
+    async with PeopleCnAdapter(config=local, transport=transport) as adapter:
+        page = await adapter.fetch_page(WINDOW.keyword, WINDOW)
+    assert page.status == "waiting_auth" and "rule_id=80001" in page.error_msg
+
+
+@pytest.mark.parametrize("code,text,status", [
+    (403, "Forbidden", "waiting_auth"), (200, "<html>验证码</html>", "waiting_auth"),
+    (403, '{"error_403_type":"cli_ip"}', "retry_wait"), (500, "error", "retry_wait"),
+])
+async def test_restricted_bootstrap(local, code, text, status):
+    calls = []
+
+    def serve(request):
+        calls.append(request.method)
+        return httpx.Response(code, text=text)
+
+    async with PeopleCnAdapter(config=local) as adapter:
+        adapter.client = httpx.AsyncClient(transport=httpx.MockTransport(serve))
+        page = await adapter.fetch_page(WINDOW.keyword, WINDOW)
+        assert calls == ["GET"] and page.status == status
+        assert not adapter._bootstrapped
+
+
+def test_search_headers(local):
+    for site in ("chinanews", "xinhua_net", "cctv_web"):
+        assert get_adapter(site, config=local)._search_headers() == {"Accept-Encoding": "identity"}
+    headers = PeopleCnAdapter(config=local)._search_headers()
+    assert "Chrome/" in headers["User-Agent"] and headers["Accept-Language"] == "zh-CN,zh;q=0.9"
+
+
+async def test_session_bootstrap(local):
+    calls = []
+
+    def serve(req):
+        calls.append(req.method)
+        if req.method == "GET":
+            assert str(req.url) == "http://search.people.cn/s/"
+            return httpx.Response(200, text="search", headers={"Set-Cookie": "__jsluid_h=synthetic; Path=/"})
+        assert req.headers["Cookie"] == "__jsluid_h=synthetic"
+        return httpx.Response(200, json=subset())
+
+    async with PeopleCnAdapter(config=local, transport=httpx.MockTransport(serve)) as adapter:
+        await adapter._ensure_session()
+        await adapter._ensure_session()
+        await adapter.fetch_page(WINDOW.keyword, WINDOW)
+    assert calls == ["GET", "POST"]
+
+
+@pytest.mark.parametrize("message", ["访问已被拒绝", "Access Denied"])
+async def test_explicit_denial_precedes_cli_ip(local, message):
+    response = httpx.Response(403, json={"error_403_type": "cli_ip", "message": message})
+    async with PeopleCnAdapter(config=local, transport=httpx.MockTransport(lambda _: response)) as adapter:
+        page = await adapter.fetch_page(WINDOW.keyword, WINDOW)
+    assert page.status == "waiting_auth" and page.error_msg.startswith("access_denied:")
+
+
+@pytest.mark.parametrize("code,body,delay", [
+    (403, '{"error_403_type":"cli_ip"}', None),
+    (403, (FIX / "people_cn_waf_cli_ip.html").read_text("utf8"), None),
+    (403, "创宇盾 请稍后重试", "23"),
+    (200, (FIX / "people_cn_waf_cli_ip.html").read_text("utf8"), None),
+])
+async def test_waf_cooldown(local, code, body, delay):
+    headers = {"Content-Type": "text/html"}
+    if delay:
+        headers["Retry-After"] = delay
+    replies = iter([httpx.Response(code, text=body, headers=headers), httpx.Response(200, json=subset())])
+    async with PeopleCnAdapter(config=local, transport=httpx.MockTransport(lambda _: next(replies))) as adapter:
+        page = await adapter.fetch_page(WINDOW.keyword, WINDOW)
+        assert page.status == "retry_wait" and page.headers == {"Retry-After": delay or "15"}
+        assert page.error_msg == f"waf_rate_limit: cli_ip (HTTP {code})"
+        assert (await adapter.fetch_page(WINDOW.keyword, WINDOW)).records
+
+
+async def test_waf_retry_checkpoint(local, db):
+    pid = db.create_plan("cooldown", local, [WINDOW])
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    replies = iter([httpx.Response(403, json={"error_403_type": "cli_ip"}), httpx.Response(200, json=subset())])
+    options = offline(local, lambda _: next(replies))
+    report = await run_plan(db, local, pid, max_pages=1, max_articles=0, clock=lambda: now, **options)
+    assert not report["auth_diagnostics"] and db.window_stats(pid) == {"retry_wait": 1}
+    assert datetime.fromisoformat(report["next_retry_at"]) == now + timedelta(seconds=15)
+    now += timedelta(seconds=16)
+    await run_plan(db, local, pid, resume=True, max_articles=0, clock=lambda: now, **options)
+    assert db.window_stats(pid) == {"succeeded": 1}
+
+
+@pytest.mark.parametrize("text,reason", [("疑似黑客攻击", "access_denied"),
+                                         ("创宇盾 请稍后重试 验证码", "captcha_required"),
+                                         ("创宇盾 请稍后重试 请登录", "login_expired")])
+async def test_waf_manual_review(local, text, reason):
+    transport = httpx.MockTransport(lambda _: httpx.Response(403, text=text))
+    async with PeopleCnAdapter(config=local, transport=transport) as adapter:
+        page = await adapter.fetch_page(WINDOW.keyword, WINDOW)
+    assert page.status == "waiting_auth" and page.error_msg.startswith(reason)
+
+
+def test_waf_block_retry_resume(local, db, tmp_path, monkeypatch, capsys):
+    pid = db.create_plan("r2's", local, [WINDOW])
+    config = tmp_path / CONFIG
+    body = (FIX / "people_cn_waf_rule80001.html").read_text("utf8")
+    options = offline(local, lambda _: httpx.Response(403, text=body))
+    for resume in (False, True):
+        report = asyncio.run(run_plan(db, local, pid, resume=resume, config_path=config, **options))
+        info, = report["auth_diagnostics"]
+        assert (info["source"], info["stage"], info["auth_reason"]) == (SITE, "index", "access_denied")
+        assert info["status_code"] == 403 and info["article_title"] == WINDOW.keyword
+        assert info["inspect_url"] == local.newspapers[SITE]["search_url"]
+        assert info["window_id"] == db.db.execute("SELECT window_id FROM windows").fetchone()[0]
+        assert info["page_no"] == 1
+        assert info["detail"] == "access_denied: cloudwaf rule_id=80001 (HTTP 403)"
+        assert info["check_command"] is None
+        common = "--plan 'r2''s' --source people_cn"
+        suffix = " --config '" + str(config).replace("'", "''") + "'"
+        assert info["resume_commands"] == [
+            f"python -m newscollector retry {common} --stage index --reason waiting_auth" + suffix,
+            f"python -m newscollector resume {common}" + suffix]
+    _show_auth(info)
+    output = capsys.readouterr().err
+    assert "【people_cn 已暂停】" in output and info["detail"] in output
+    assert "198.51.100.1" not in output and "synthetic-secret" not in output
+    args = ["--plan", "r2's", "--source", SITE, "--config", str(config)]
+    cli = CliRunner()
+    result = cli.invoke(app, ["retry", *args, "--stage", "index", "--reason", "waiting_auth"])
+    assert result.exit_code == 0 and db.window_stats(pid) == {"pending": 1}
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=subset()))
+    monkeypatch.setattr("newscollector.runner.get_adapter", lambda *a, **kw: PeopleCnAdapter(transport=transport, **kw))
+    result = cli.invoke(app, ["resume", *args, "--max-articles", "0"])
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert db.window_stats(pid) == {"succeeded": 1}
+
+
+async def test_inspect_url_redaction(local, db, capsys):
+    local.newspapers[SITE]["search_url"] += "?jwt=synthetic&sid=private&code=private#frag"
+    pid = db.create_plan("redaction", local, [WINDOW])
+    report = await run_plan(db, local, pid, **offline(local, lambda _: httpx.Response(403)))
+    info, = report["auth_diagnostics"]
+    assert info["inspect_url"] == local.newspapers[SITE]["search_url"].split("?")[0]
+    _show_auth(info)
+    stats = db.db.execute("SELECT stats_json FROM executions").fetchone()[0]
+    for output in (json.dumps(info), capsys.readouterr().err, stats):
+        assert "jwt" not in output and "private" not in output and "#frag" not in output
+
+
+async def test_fetch_auth_diagnostic(local, db):
+    pid = db.create_plan("fetch", local, [WINDOW])
+    options = offline(local, lambda req: httpx.Response(200, json=subset()) if req.method == "POST"
+                      else httpx.Response(401, text="请登录"))
+    report = await run_plan(db, local, pid, **options)
+    info, = report["auth_diagnostics"]
+    assert info["stage"] == "fetch" and info["status_code"] == 401
+    assert info["window_id"] is info["page_no"] is None
+    assert info["article_title"] == TITLE and info["inspect_url"] == URL
 
 
 async def test_resume_and_drift(local, db):
@@ -196,6 +364,32 @@ async def test_capacity(local, db):
     assert db.window_stats(pid) == {"partial_capacity": 1}
     hits, msg = db.db.execute("SELECT reported_hits,error_msg FROM windows WHERE plan_id=?", (pid,)).fetchone()
     assert hits == 11 and msg
+
+
+@pytest.mark.parametrize("provider_id,content_id,expected", [
+    ("41735359", "L_41735359", "accepted"),
+    ("2000041735359", "L_41735359", "accepted"),
+    ("2000041735350", "L_41735359", "needs_review"),
+    ("9999941735359", "L_41735359", "needs_review"),
+    ("41735359", "L_41735350", "needs_review"),
+])
+def test_n2_article_identity(local, provider_id, content_id, expected):
+    url = "https://jl.people.com.cn/n2/2025/0116/c358232-41735359.html"
+    text = (FIX / "people_cn_n2_empty_h1.html").read_text("utf8").replace("L_41735359", content_id)
+    record = IndexRecordInput(provider_id, TITLE, original_url=url)
+    result = PeopleCnAdapter(config=local).parse_article_html(text, url, record=record)
+    assert result.template_id == "people_cn_modern"
+    assert result.title == record.title_raw
+    assert result.quality_status == expected
+    assert ("article_id_mismatch" in result.quality_warnings) == (expected == "needs_review")
+
+
+def test_n1_article_identity(local):
+    url = "https://gongyi.people.com.cn/n1/2025/0116/c151132-40812996.html"
+    text = ARTICLE.replace("</head>", '<meta name="contentid" content="40812996"></head>')
+    record = IndexRecordInput("1000040812996", TITLE, original_url=url)
+    result = PeopleCnAdapter(config=local).parse_article_html(text, url, record=record)
+    assert result.quality_status == "accepted"
 
 
 def test_articles(local):

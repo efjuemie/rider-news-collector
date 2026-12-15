@@ -1,10 +1,48 @@
 import gzip
 import hashlib
 import os
+from pathlib import Path
 
 import pytest
 
 from newscollector.archive import HtmlArchive
+from newscollector.index.importer import has_credentials
+
+
+@pytest.mark.parametrize("body", [
+    '{"url":"https://a.test/?access_token=synthetic"}',
+    "https://a.test/;cookie=synthetic",
+    '<a href="/app;jsessionid=synthetic">',
+    '<a href="/login?token=synthetic">',
+    "https://user:pass@a.test/",
+    "https://data.people.com.cn/rmrb/detail?foo=1",
+    "//data.people.com.cn/detail?nonbusiness=1",
+    r"/p\u003fid=1\u0026key\u003dsynthetic",
+    "/p?id=1&amp;token=synthetic", "/p%3Bcookie%3Dsynthetic",
+    "/p#token =synthetic", "//user%40a.test/", "/p;token=synthetic",
+    "https://a.test/p;document.cookie=synthetic",
+    "/p?access_token=x", "/p;jsessionid=x", "/p;cookie=x", "/p;document.cookie=x",
+    "/p+;cookie=x", "/p;jsessionid%20=x", ";jsessionid=x",
+    '<script>var u="/p;document.cookie=x";</script>',
+    '<script>a=1;document.cookie="https://a.test/?access_token=x";</script>',
+    '<script>a="x";document.cookie="https://a.test/?access_token=x";</script>',
+    """<script>var u='/p);document.cookie="x"';</script>""",
+    'a="x";document.cookie="synthetic";',
+])
+def test_sensitive_response(tmp_path, body):
+    with pytest.raises(ValueError, match="Sensitive URL in response"):
+        HtmlArchive(tmp_path).write_bytes(body.encode())
+
+
+@pytest.mark.parametrize("body", [
+    b'<script>document.cookie="a=1; path=/";document.cookie = "HBB_HC=synthetic";</script>',
+    b'<SCRIPT>a="x";window.document.cookie="synthetic";</SCRIPT>',
+    (Path(__file__).parents[1] / "fixtures/websites/cctv_web_inline_cookie.html").read_bytes(),
+])
+def test_cookie_assignment_is_not_a_url(tmp_path, body):
+    archive = HtmlArchive(tmp_path)
+    assert archive.read_bytes(archive.write_bytes(body)) == body
+    assert has_credentials("https://a.test/p;document.cookie =synthetic")
 
 
 def test_atomic(tmp_path, monkeypatch):

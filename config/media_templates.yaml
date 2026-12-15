@@ -131,7 +131,7 @@ templates:
     domains: [paper.people.com.cn]
     path_prefix: /rmrb/
     verified: true
-    title_xpath: '//h1'
+    title_xpath: '//h1[normalize-space(.)!=""]'
     edition_xpath: '//meta[@name="edition"]/@content | //*[contains(concat(" ",normalize-space(@class)," ")," ban_t ") or contains(concat(" ",normalize-space(@class)," ")," ban ") or contains(concat(" ",normalize-space(@class)," ")," paper-bot ")][contains(.,"版")]'
     body_xpath: '//*[@id="ozoom" or @id="FontZoom" or @id="rm_txt_zw" or @id="rwb_zw"] | //*[contains(concat(" ",normalize-space(@class)," ")," rm_txt_con ") or contains(concat(" ",normalize-space(@class)," ")," box_con ")][not(//*[@id="rm_txt_zw" or @id="rwb_zw"])]'
   - <<: *people_cn_paper
@@ -144,7 +144,7 @@ templates:
     carrier: website
     domains: [people.com.cn]
     verified: true
-    title_xpath: '//h1'
+    title_xpath: '//h1[normalize-space(.)!=""]'
     body_xpath: '//*[@id="rm_txt_zw"] | //*[contains(concat(" ",normalize-space(@class)," ")," rm_txt_con ")][not(//*[@id="rm_txt_zw"])]'
   - <<: *people_cn
     id: people_cn_legacy

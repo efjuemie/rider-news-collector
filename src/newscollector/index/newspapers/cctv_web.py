@@ -1,3 +1,4 @@
+import json
 import re
 from datetime import date, datetime
 from html import unescape
@@ -7,6 +8,7 @@ from lxml import etree, html
 
 from ...parse.pipeline import BRIEF, parse_html
 from ..base import IndexRecordInput, PaginationDrift, compute_page_fingerprint
+from ..importer import JS_NONCODE
 from .base import SourceCapabilities
 from .web_common import (WebNewsAdapter, WebPage, detect_restriction, extract_iso_date,
                          stable_provider_id, validate_official_url, verify_web_article)
@@ -238,6 +240,7 @@ class CctvWebAdapter(WebNewsAdapter):
             root = html.document_fromstring(html_text)
         except (etree.ParserError, ValueError):
             root = html.Element("html")
+        _hydrate_contentdate(root)
         _clean(root)
         bodies = [node for tpl in self.config.templates if tpl.get("only_source") == self.source_id
                   for node in root.xpath(tpl["body_xpath"])]
@@ -301,14 +304,60 @@ _NOISE = re.compile(r"(?:^|[\s_-])(?:side|sidebar|aside|footer|nav|navigation|re
                     r"rank|hot|video[-_]?list|subtitles?|program[-_]?subtitle|editor|hide|hidden|sr-only)(?=$|[\s_-])", re.I)
 
 
+_SCRIPT_TOKEN = re.compile(
+    JS_NONCODE + r"""|(?:^|;)\s*var\s+contentdate\s*=\s*(['"])((?:\\[^\r\n]|(?!\1)[^\\\r\n])*)\1\s*(?=;|$)""",
+    re.M)
+
+
+def _is_noise(node):
+    markers = f'{node.get("class", "")} {node.get("id", "")}'
+    return (node.tag in ("aside", "nav", "footer", "style", "noscript") or _NOISE.search(markers)
+            or "hidden" in node.attrib or node.get("aria-hidden", "").lower() == "true"
+            or re.search(r"display\s*:\s*none|visibility\s*:\s*hidden", node.get("style", ""), re.I))
+
+
+def _hydrate_contentdate(root):
+    for node in root.xpath("//template"):
+        node.drop_tree()
+    area = next((node for node in root.xpath('//*[@id="content_area"]')
+                 if not _is_noise(node) and not any(map(_is_noise, node.iterancestors()))), None)
+    if area is None:
+        return
+    if area.text_content().strip() or area.xpath(".//p|.//img|.//video|.//figure|.//iframe|.//audio"):
+        return
+
+    # Convert JS-only escapes and bare double quotes to JSON, one token at a time.
+    def json_escape(match):
+        token = match[0]
+        if token.startswith(r"\x"):
+            return r"\u00" + token[2:]
+        return {r"\'": "'", '"': r'\"'}.get(token, token)
+
+    for script in area.xpath("../script[not(@src)]"):
+        if _is_noise(script) or script.get("type", "").strip().lower() not in {
+                "", "text/javascript", "application/javascript", "application/x-javascript", "text/ecmascript"}:
+            continue
+        match = next((token for token in _SCRIPT_TOKEN.finditer(script.text or "") if token[1]), None)
+        if not match:
+            continue
+        literal = re.sub(r'\\x[0-9a-fA-F]{2}|\\.|"', json_escape, match[2])
+        try:
+            fragment = json.loads('"' + literal + '"', strict=False)
+            nodes = html.fragments_fromstring(fragment)
+        except (ValueError, etree.ParserError):
+            continue
+        if nodes:
+            if isinstance(nodes[0], str):
+                area.text = nodes.pop(0)
+            area.extend(nodes)
+            return
+
+
 def _clean(root):
     for node in root.xpath("//template"):
         node.drop_tree()
     for node in root.xpath("/html/body//*"):
-        markers = f'{node.get("class", "")} {node.get("id", "")}'
-        if (node.tag in ("aside", "nav", "footer", "script", "style", "noscript") or _NOISE.search(markers)
-                or "hidden" in node.attrib or node.get("aria-hidden", "").lower() == "true"
-                or re.search(r"display\s*:\s*none|visibility\s*:\s*hidden", node.get("style", ""), re.I)
+        if (node.tag == "script" or _is_noise(node)
                 or (node.tag in ("div", "p", "span") and re.match(r"^\s*(?:责任编辑|编辑|节目字幕)\s*[:：]",
                                                                   node.text_content().strip()))):
             node.drop_tree()
