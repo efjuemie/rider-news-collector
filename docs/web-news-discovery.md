@@ -9,7 +9,7 @@
 | people_cn | 是 | 是，时间倒序 | page | 10 | 未实测，默认不设 | 否，另取原文 | 否 |
 | xinhua_net | 否 | 是，时间倒序 | page | 10（配置值） | 未实测，不设 | 否，另取原文 | 是，支持隔离 CDP |
 | chinanews | 是 | 时间排序 | page | 10 | 未知 | 否，另取原文 | 检索无需 |
-| cctv_web | 无任意起止日 | 是，时间倒序 | page | 未知 | 未知 | 否，另取原文 | 检索无需 |
+| cctv_web | 无任意起止日 | 是，时间倒序 | page | 10 | 未实测，不设 | 否，另取原文 | 检索无需 |
 
 ### 人民网 · people_cn
 
@@ -54,8 +54,8 @@ Vite/React 入口 `https://so.news.cn/#search/<searchFields>/<keyword>/<curPage>
 
 ### 央视网文字新闻 · cctv_web（W2-3）
 
-HTTPX GET `https://search.cctv.com/search.php?qtext=...&type=web&sort=date&datepid=1&channel=&vtime=-1&page=1` 返回 200。实测时间倒序，页面显示“共1650条”。链接形如 `link_p.php?targetpage=<编码后的原文地址>`，解码后仍需核验主机。零结果同时出现“抱歉，没有找到‘…’的相关网页结果”（页面使用中文双引号）及 .outer li 数量为 0。末页、编码及实际可访问上限未核实。
+据 2026-12-15 调度方实测，HTTPX GET `https://search.cctv.com/search.php?qtext=...&type=web&sort=date&datepid=1&channel=&vtime=-1&page=1` 返回 200 和 UTF-8 HTML。每页 10 条，样例显示“共1650条”。从 `.outer li` 或 `.tuwenjg li` 读取结果，解析 `link_p.php?targetpage=<编码后的原文地址>&point=web_normal&ref=...` 中的目标地址。直链与解码后的地址均限定为 cctv.com、cntv.cn 及其子域。仅在出现“抱歉，没有找到‘…’的相关网页结果”（页面使用中文双引号）、无结果项且页外无访问限制信号时确认零结果。
 
-datepid 的 1 至 5 依次为不限、一天、一周、一月、一年内，无自选区间。按倒序扫描并在本地过滤，过新的记录跳过，置顶或单页乱序不能触发早停。确认时间单调且越过下界后方可停止。遇容量限制记录最早可达日期与 partial_capacity。
+`datepid` 的 1 至 5 依次为不限、一天、一周、一月、一年内，无自选区间。按 `page=N` 或“下一页”倒序扫描，在本地过滤过新的记录。续跑保留跳过页和已提交页的指纹及排序状态，避免置顶或单页乱序触发早停。实际可访问上限未知。若翻页结束或尾页截断时仍未确认单调越过起始日，提交可达记录并标记 `partial_capacity`，记录最早可达日期。
 
-jingji.cctv.com、news.cctv.com 和带完整实录的 v.cctv.com 可见 h1、#content_area / .content_area、.info（来源与时间）和 meta source、contentid。部分 news.cctv.com 的 ARTI…shtml 仅含视频，#content_area 和 #text_area 均为空。须按正文证据判断，可保留完整文字实录，纯视频记不可用，禁止用简介补齐。
+jingji.cctv.com、news.cctv.com、business.cctv.com 和带完整实录的 v.cctv.com 可见 `h1`、`#content_area` / `.content_area`、`.info` / `.info1`（来源与时间）和 meta source、contentid。核对稿头日期及 URL 与 contentid 的稿件编号。旧版 `#text_area`、`.cnt_bd` 和 `.cnt_body` 仅用合成样本验证。实测 news.cctv.com 的 `ARTIMDIUULyhVYq3AFtKSmiD261215.shtml` 仅含视频，两个正文区域均为空。此类页面保留索引，禁止用简介或图注补齐。完整节目文字实录须通过与文字新闻相同的正文和身份校验。

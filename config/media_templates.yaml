@@ -191,3 +191,18 @@ templates:
   - <<: *chinanews
     id: chinanews_modern
     match_xpath: '//*[contains(concat(" ",normalize-space(@class)," ")," left_zw ")]'
+  - &cctv_web
+    id: cctv_web_modern
+    only_source: "cctv_web"
+    source_id: cctv_web
+    carrier: website
+    domains: [cctv.com, cntv.cn]
+    verified: true
+    title_xpath: '//h1'
+    body_xpath: &cctv_body '//*[@id="content_area" or contains(concat(" ",normalize-space(@class)," ")," content_area ")]'
+    match_xpath: *cctv_body
+  - <<: *cctv_web
+    id: cctv_web_legacy
+    verified: false
+    body_xpath: &cctv_legacy '//*[@id="text_area" or contains(concat(" ",normalize-space(@class)," ")," cnt_bd ") or contains(concat(" ",normalize-space(@class)," ")," cnt_body ")]'
+    match_xpath: *cctv_legacy

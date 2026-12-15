@@ -306,7 +306,7 @@ class Repository:
                 validate_page_count(number, len(page.raw_ids), page.raw_total, size, page.is_last)
             elif web_raw:
                 # Official search totals include out-of-window and off-site rows.
-                if source == "xinhua_net":
+                if source in ("xinhua_net", "cctv_web"):
                     # Skipped newer pages do not advance the committed page number.
                     cursor = json.loads(window["pagination_state_json"] or "{}")
                     raw = cursor.get("raw_page", number)
