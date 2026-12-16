@@ -5,6 +5,7 @@ from difflib import SequenceMatcher
 
 from lxml import etree, html
 
+from ..fetch.encoding import is_blocking_encoding_warning
 from . import gne_engine, template_engine, trafilatura_engine
 from .base import ParseResult
 from .evidence import SUMMARY, clean_page, clean_source, metadata
@@ -76,6 +77,13 @@ def _grade(result: ParseResult, index_title: str | None, headings: set[str]) -> 
     return 3, len(body)
 
 
+def check_replacement_chars(result: ParseResult) -> None:
+    if "\ufffd" in (result.body_text or "") or "\ufffd" in (result.title or ""):
+        if "replacement_char_body" not in result.quality_warnings:
+            result.quality_warnings.append("replacement_char_body")
+        result.quality_status = "needs_review"
+
+
 def parse_html(text: str, url: str, index_title: str | None = None,
                templates: list[dict] | None = None, encoding_warnings: list[str] | None = None,
                *, source_id: str | None = None) -> ParseResult:
@@ -111,8 +119,9 @@ def parse_html(text: str, url: str, index_title: str | None = None,
         if candidate.quality_status == "accepted" or candidate.carrier == "newspaper":
             break
     best.quality_warnings.extend(warnings)
-    if best.quality_status == "accepted" and {"encoding_ambiguous", "high_mojibake", "high_replacement_rate"}.intersection(warnings):
+    if best.quality_status == "accepted" and any(is_blocking_encoding_warning(w) for w in warnings):
         best.quality_status = "needs_review"
+    check_replacement_chars(best)
     if source_id == "people_cn":
         best.published_at_raw, best.source_raw = date, source
     else:

@@ -114,6 +114,16 @@ $plan = 'rider-four-websites-2020-2026'
 
 4. **新华网（`xinhua_net`）后续正式续跑**：确认端口 `9232`（`.local\websites-chrome-profile`）隔离 Chrome 正在运行后，再按第 4 节命令执行 `resume --source xinhua_net --cdp-url http://127.0.0.1:9232`。
 
+5. **中国新闻网（`chinanews`）专项恢复（第 6 次正式执行历史异常）**：等待其他采集进程退出后，按顺序离线重解析历史 374 份归档、重置 18 个异常检索窗口并续跑（保留已完成 3 窗与已提交 44 页，不重建计划）：
+
+```powershell
+& $py -m newscollector reparse --config $cfg --plan $plan --source chinanews
+& $py -m newscollector retry --config $cfg --plan $plan --stage index --source chinanews --reason needs_review
+& $py -m newscollector resume --config $cfg --plan $plan --source chinanews
+& $py -m newscollector status --config $cfg --plan $plan
+& $py -m newscollector audit --config $cfg --plan $plan --json
+```
+
 ### 6.2 通用按需恢复示例
 
 ```powershell

@@ -71,10 +71,10 @@ def offline(cfg, handler):
                 downloader_transport=transport)
 
 
-async def fetch(cfg, text, code=200, state=None):
+async def fetch(cfg, text, code=200, state=None, window=WINDOW):
     transport = httpx.MockTransport(lambda req: httpx.Response(code, text=text))
     async with ChinaNewsAdapter(config=cfg, transport=transport) as site:
-        return await site.fetch_page(WINDOW.keyword, WINDOW, state)
+        return await site.fetch_page(window.keyword, window, state)
 
 
 def form(req):
@@ -126,6 +126,122 @@ async def test_search_and_resume(cfg, db):
     assert first["title_raw"] == "100名外卖骑手有了休息站" and first["provider_id"] == "10749279"
     assert first["date_raw"] == "2026-12-15" and first["summary_raw"] == FIRST["content_without_tag"]
     assert len(list((cfg.paths.html_dir / "index").rglob("*.gz"))) == 2
+
+
+async def test_list_title_and_script_template(cfg):
+    text = fixture("search_list_title").text
+    page = await fetch(cfg, text)
+    assert page.status == "succeeded" and page.is_last and not page.empty_confirmed
+    first, second = page.records
+    assert first.title_raw == "“外卖骑手”，辛苦了！" and first.summary_raw == "原文含 ]; 符号。"
+    assert first.original_url == "https://www.chinanews.com.cn/sh/2025/05-01/101.shtml"
+    assert second.original_url == "https://www.chinanews.com.cn/sh/2025/04-30/102.shtml"
+    assert second.date_raw == "2025-04-30" and second.summary_raw == "驿站开放。"
+    external = await fetch(cfg, text.replace("//www.chinanews.com.cn", "//example.org"))
+    assert external.records == [first] and external.reported_hits == 2
+    assert page.raw_ids == ("101", "102")
+    assert external.raw_ids[0] == "101" and external.raw_ids[1].startswith("isolated:external_host:2:")
+    assert external.page_fingerprint != page.page_fingerprint
+    with pytest.raises(PaginationDrift, match="Contradictory empty marker"):
+        await fetch(cfg, text + "<p>没有找到相关内容</p>")
+
+
+@pytest.mark.parametrize("bad", [
+    {"title": []}, {"title": ["甲", "乙"]}, {"title": [1]}, {"title": {}}, {"title": 1},
+    {"url": "//bad_host/story"}, {"url": "//user:pass@www.chinanews.com.cn/story"},
+    {"pubtime": []}, {"content_without_tag": []}, {"unique_id": [1, 2]}, {"unique_id": [None]},
+])
+def test_malformed_scalar(adapter, bad):
+    with pytest.raises(PaginationDrift, match="Malformed China News record"):
+        adapter._record(dict(FIRST, **bad), WINDOW)
+
+
+@pytest.mark.parametrize("field", ["title", "url"])
+@pytest.mark.parametrize("absent", [True, False])
+async def test_missing_field_isolated(cfg, field, absent):
+    item = dict(FIRST)
+    if absent:
+        del item[field]
+    else:
+        item[field] = None
+    page = await fetch(cfg, search(1, 2, [FIRST, item]))
+    assert [r.original_url for r in page.records] == [URL]
+    assert page.raw_ids[0] == "10749279"
+    assert page.raw_ids[1].startswith(f"isolated:missing_{field}:2:")
+    assert page.isolated_records == (dict(page_no=1, position=2, reason=f"missing_{field}", host=None),)
+
+
+@pytest.mark.parametrize("ident", ["999", "10749279"])
+async def test_external_id_isolated(cfg, ident):
+    item = dict(FIRST, url=f"https://example.org/sh/{ident}.shtml?ref=synthetic", unique_id="4-8-11")
+    page = await fetch(cfg, search(1, 2, [item, FIRST]))
+    assert [r.original_url for r in page.records] == [URL]
+    assert len(page.raw_ids) == 2
+    assert page.isolated_records == (dict(page_no=1, position=1, reason="external_host", host="example.org"),)
+    with pytest.raises(PaginationDrift, match="Malformed China News record"):
+        await fetch(cfg, search(1, 2, [dict(item, url=URL), FIRST]))
+
+
+async def test_external_id_matches_official(cfg):
+    official = rows(101, 1)[0]
+    external = dict(official, url="https://example.org/sh/101.shtml")
+    page = await fetch(cfg, search(1, 2, [external, official]))
+    assert [r.original_url for r in page.records] == [official["url"]]
+    assert page.raw_ids[0].startswith("isolated:external_host:") and page.raw_ids[1] == "101"
+    assert page.isolated_records == (dict(page_no=1, position=1, reason="external_host", host="example.org"),)
+
+
+async def test_repeated_page_with_isolated_records(cfg, db):
+    items = rows(101, 10)
+    del items[0]["title"]
+    del items[1]["url"]
+    items[2]["url"] = "https://example.org/sh/103.shtml"
+    first = await fetch(cfg, search(1, 20, items))
+    second = await fetch(cfg, search(2, 20, items), state={"page_no": 2})
+    assert first.raw_ids == second.raw_ids
+    assert first.page_fingerprint == second.page_fingerprint
+    pid = db.create_plan("repeat", cfg, [WINDOW])
+    wid = db.list_pending_windows(pid)[0]["window_id"]
+    db.commit_index_page(wid, first)
+    with pytest.raises(PaginationDrift, match="Repeated web page"):
+        db.commit_index_page(wid, second)
+
+
+async def test_isolated_attempts_once_per_commit(cfg, db):
+    page = await fetch(cfg, search(1, 3, [FIRST, dict(FIRST, title=None), dict(FIRST, url=None)]))
+    pid = db.create_plan("isolated", cfg, [WINDOW])
+    wid = db.list_pending_windows(pid)[0]["window_id"]
+    eid = db.create_execution(pid)
+    for _ in range(2):
+        db.commit_index_page(wid, page, execution_id=eid)
+    attempts = db.db.execute("""SELECT error_msg FROM attempts WHERE stage='index' AND ref_id=?
+        AND execution_id=? AND error_type='IsolatedIndexRecord' ORDER BY attempt_id""", (wid, eid))
+    messages = [json.loads(row[0]) for row in attempts]
+    assert [(msg["page_no"], msg["reason"]) for msg in messages] == [
+        (1, "missing_title"), (1, "missing_url")]
+
+
+@pytest.mark.parametrize("query", [" 外卖师傅 ", "外卖师傅\u3000"])
+async def test_js_empty_literal_query(cfg, query):
+    text = fixture("search_js_empty").text.replace(r'"\u5916\u5356\u5E08\u5085"', json.dumps(query))
+    page = await fetch(cfg, text, window=replace(WINDOW, keyword="外卖师傅"))
+    assert page.status == "needs_review" and not page.empty_confirmed
+
+
+async def test_js_empty(cfg):
+    text = fixture("search_js_empty").text
+    window = replace(WINDOW, keyword="外卖师傅")
+    page = await fetch(cfg, text, window=window)
+    assert page.status == "succeeded" and page.empty_confirmed and page.is_last and page.reported_hits == 0
+    for bad in (text.replace("var q =", "var other ="), text.replace("没有找到相关内容", ""),
+                text.replace(r"\u5085", r"\u624B")):
+        page = await fetch(cfg, bad, window=window)
+        assert page.status == "needs_review" and not page.empty_confirmed
+
+
+async def test_visible_empty_mismatched_query(cfg):
+    page = await fetch(cfg, EMPTY.replace("<script>", '<script>var q = "other";'))
+    assert page.status == "needs_review" and not page.empty_confirmed
 
 
 async def test_empty(cfg):
@@ -237,6 +353,34 @@ async def test_single_day_without_site_cap(cfg, db):
     assert db.db.execute("SELECT count(*) FROM query_hits").fetchone()[0] == 11
 
 
+async def test_gallery_cms_id(cfg, adapter):
+    gallery = dict(unique_id="4-8-10720709", primary_channel="tp", title="漫步雄安新区 感受“千年之城”新韵",
+                   url="http://www.chinanews.com.cn/tp/hd2011/2026/10-25/1208812.shtml",
+                   pubtime="2026-10-25 16:25:23")
+    page = await fetch(cfg, search(1, 2, [FIRST, gallery]))
+    assert page.status == "succeeded" and len(page.records) == 2
+    record = page.records[1]
+    assert record.provider_id == "10720709" and record.original_url == gallery["url"]
+    parsed = adapter.parse_article_html(MODERN, record.original_url, record=record)
+    assert parsed.quality_status == "needs_review" and "image_only" in parsed.quality_warnings
+
+
+def test_traversal_matching_id(adapter):
+    with pytest.raises(PaginationDrift, match="Malformed China News record"):
+        adapter._record(dict(FIRST, url="/tp/../sh/101.shtml", unique_id="4-8-101"), WINDOW)
+
+
+def test_gallery_traversal(adapter):
+    item = dict(FIRST, url="http://www.chinanews.com.cn/tp/../sh/999.shtml", unique_id="4-8-10720709")
+    with pytest.raises(PaginationDrift, match="Malformed China News record"):
+        adapter._record(item, WINDOW)
+
+
+def test_article_id_mismatch(adapter):
+    with pytest.raises(PaginationDrift, match="Malformed China News record"):
+        adapter._record(dict(FIRST, unique_id="4-8-11"), WINDOW)
+
+
 def test_identity_keys(adapter):
     def key(url, native=None):
         return adapter._record(dict(FIRST, url=url, unique_id=native), WINDOW)[0]
@@ -270,6 +414,16 @@ def test_articles(adapter, name, encoding, stamp, source, template):
     assert parsed.parser_version.endswith("+chinanews") and parsed.carrier == "website"
     assert parsed.source_raw == source and parsed.published_at_raw == stamp
     assert len(parsed.paragraphs) == 2 and "“听到同事说‘里面有热水’，我就进来看看。”" in parsed.paragraphs[0]
+
+
+def test_article_comment_gbk(adapter):
+    footer = b"<!--[4,322,105] published at 2018-01-11 16:38:48 from #10 by \xc8\xce\xb5\xcf-->"
+    decoded = decode_html(MODERN.encode() + footer)
+    assert decoded.encoding == "utf-8" and not decoded.warnings
+    parsed = adapter.parse_article_html(decoded.text, URL, record=adapter._record(FIRST, WINDOW)[1])
+    assert parsed.quality_status == "accepted"
+    assert "“听到同事说‘里面有热水’，我就进来看看。”" in parsed.body_text
+    assert "\ufffd" not in parsed.body_text
 
 
 def test_identity(adapter):

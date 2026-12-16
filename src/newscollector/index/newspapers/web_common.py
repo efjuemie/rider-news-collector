@@ -143,6 +143,7 @@ class WebPage(PageResult):
     error_msg: str | None = None
     raw_ids: tuple[str, ...] = ()
     headers: dict | None = None
+    isolated_records: tuple[dict, ...] = ()
 
     @property
     def page_fingerprint(self):

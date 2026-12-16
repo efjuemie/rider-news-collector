@@ -11,7 +11,7 @@ from ..archive import HtmlArchive, decompress_http_body
 from ..config import Config, validate_config_urls
 from ..fetch.downloader import FetchResult, Snapshot, canonicalize_url
 from ..index.base import IndexPageResult, IndexRecordInput, PaginationDrift, validate_page_count
-from ..index.importer import has_credentials, valid_url
+from ..index.importer import has_credentials, safe_diagnostic, valid_url
 from ..index.newspapers.cyol import CyolPage
 from ..index.newspapers.gmw import GmwPage
 from ..index.newspapers.people_daily import checked_document
@@ -322,6 +322,11 @@ class Repository:
                     validate_page_count(number, len(page.raw_ids), total, size, page.is_last)
             elif source != "ringdata" and not web_eof:
                 validate_page_count(number, len(ids), total, size, page.is_last)
+            if isinstance(page, WebPage) and page.isolated_records:
+                for item in page.isolated_records:
+                    diagnostic = json.dumps({"page_no": number, **item}, ensure_ascii=False, separators=(",", ":"))
+                    self.record_attempt("index", window_id, execution_id, "IsolatedIndexRecord",
+                                        safe_diagnostic(diagnostic)[:500])
             for position, r in enumerate(records, 1):
                 invalid = isinstance(page, GmwPage) and position in page.invalid_dates
                 error = f"invalid_date: {r.date_raw!r}" if invalid else None

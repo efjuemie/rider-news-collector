@@ -1,5 +1,7 @@
 import pytest
 
+from newscollector import runner
+from newscollector.fetch.encoding import Decoded, decode_html
 from newscollector.parse import gne_engine, trafilatura_engine
 from newscollector.parse.base import ParseResult
 from newscollector.parse.pipeline import parse_html
@@ -138,10 +140,49 @@ def test_source_boundary(fixture, sep):
     assert parse_html(fixture("source").decode().replace("。今日", sep+"今日"), URL).source_raw == "新华社"
 
 
-@pytest.mark.parametrize("warning", ["encoding_ambiguous", "high_mojibake", "high_replacement_rate"])
-def test_encoding_review(fixture, warning):
-    result = parse_html(fixture("utf8").decode(), URL, encoding_warnings=[warning])
+@pytest.mark.parametrize("warning", ["encoding_ambiguous", "high_mojibake", "high_replacement_rate",
+                                     "replacement_char:utf-8", "replacement_char_fallback", "decode_failed:utf-8"])
+def test_encoding_review(fixture, warning, cfg):
+    text = fixture("utf8").decode()
+    result = parse_html(text, URL, encoding_warnings=[warning])
     assert result.quality_status == "needs_review" and warning in result.quality_warnings
+    row = dict(source_id=None, observed_detail_url=None, detail_url=URL, title_raw=None, verified="website")
+    parsed, _ = runner._parse(cfg, None, row, Decoded(text, "utf-8", [warning]), URL)
+    assert parsed.quality_status == "needs_review" and warning in parsed.quality_warnings
+
+
+@pytest.mark.parametrize("field", ["title", "body_text"])
+def test_extracted_replacement(fixture, monkeypatch, cfg, field):
+    def extract(*args):
+        result = ParseResult("main", "1", title="骑手", body_text="正文" * 50, quality_status="accepted")
+        setattr(result, field, getattr(result, field) + "\ufffd")
+        return result
+
+    text = fixture("utf8").decode()
+    monkeypatch.setattr(trafilatura_engine, "extract", extract)
+    result = parse_html(text, URL)
+    monkeypatch.setattr(runner, "parse_html", extract)
+    row = dict(source_id=None, observed_detail_url=None, detail_url=URL, title_raw=None, verified="website")
+    parsed, _ = runner._parse(cfg, None, row, Decoded(text, "utf-8", []), URL)
+    for article in (result, parsed):
+        assert article.quality_status == "needs_review"
+        assert article.quality_warnings.count("replacement_char_body") == 1
+
+
+def test_declared_gb18030_after_utf8_failure(fixture):
+    text = fixture("utf8").decode().replace("utf-8", "gb2312").replace("清晨", "𠀀清晨")
+    decoded = decode_html(text.encode("gb18030"), "charset=utf-8")
+    assert decoded.encoding == "gb18030" and decoded.text == text
+    assert decoded.warnings == ["encoding_conflict"]
+    result = parse_html(decoded.text, URL, encoding_warnings=decoded.warnings)
+    assert result.quality_status == "accepted" and "𠀀清晨" in result.body_text
+
+
+def test_invalid_article_bytes(fixture):
+    raw = fixture("utf8").replace(b"<p>", b"<p>\xff", 1) + b"<!-- synthetic -->"
+    decoded = decode_html(raw)
+    assert "decode_failed:utf-8" in decoded.warnings
+    assert parse_html(decoded.text, URL, encoding_warnings=decoded.warnings).quality_status == "needs_review"
 
 
 

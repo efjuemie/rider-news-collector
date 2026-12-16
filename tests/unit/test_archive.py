@@ -9,6 +9,35 @@ from newscollector.archive import HtmlArchive
 from newscollector.index.importer import has_credentials
 
 
+def test_archived_comment_recovery(tmp_path):
+    archive = HtmlArchive(tmp_path)
+    raw = b'<meta charset="utf-8"><!-- synthetic \xc8\xce\xb5\xcf-->'
+    path = archive.write_bytes(raw)
+    field = ("ptcp154;warn=decode_failed:utf-8,encoding_ambiguous,high_mojibake,"
+             "high_replacement_rate,replacement_char:utf-8,encoding_conflict")
+    restored = archive.read_decoded(path, field)
+    assert restored.encoding == "utf-8"
+    assert restored.warnings == ["high_replacement_rate", "replacement_char:utf-8", "encoding_conflict"]
+    probe = "ptcp154;warn=decode_failed:utf-8,encoding_ambiguous,high_mojibake"
+    assert archive.read_decoded(path, probe).warnings == []
+    assert archive.read_decoded(path, "cp932;warn=encoding_ambiguous").warnings == ["encoding_ambiguous"]
+    bad = archive.write_bytes(raw + b"<p>\xff</p>")
+    assert "high_replacement_rate" in archive.read_decoded(bad, field).warnings
+
+
+def test_archived_independent_warnings(tmp_path, fixture):
+    from newscollector.parse.pipeline import parse_html
+
+    archive = HtmlArchive(tmp_path)
+    path = archive.write_bytes(fixture("utf8"))
+    field = ("utf-8;warn=decode_failed:utf-8,encoding_ambiguous,high_replacement_rate,"
+             "replacement_char_fallback,encoding_conflict")
+    restored = archive.read_decoded(path, field)
+    assert restored.warnings == ["high_replacement_rate", "replacement_char_fallback", "encoding_conflict"]
+    parsed = parse_html(restored.text, "https://news.test/article", encoding_warnings=restored.warnings)
+    assert parsed.quality_status == "needs_review"
+
+
 @pytest.mark.parametrize("body", [
     '{"url":"https://a.test/?access_token=synthetic"}',
     "https://a.test/;cookie=synthetic",

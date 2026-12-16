@@ -3,7 +3,48 @@ import codecs
 import pytest
 
 from newscollector.fetch.classifier import classify_page
-from newscollector.fetch.encoding import decode_html
+from newscollector.fetch.encoding import decode_html, is_blocking_encoding_warning
+
+
+@pytest.mark.parametrize("bom,encoding", [(b"", "utf-8"), (codecs.BOM_UTF8, "utf-8-sig")])
+def test_comment_only_gbk(bom, encoding):
+    raw = b'<meta charset="utf-8"><!--\xc8\xce\xb5\xcf-->'
+    decoded = decode_html(bom + raw)
+    assert decoded.encoding == encoding and not decoded.warnings
+    assert decoded.text == raw.decode(errors="replace")
+
+
+@pytest.mark.parametrize("comment", [b"<!--x--!>", b"<!-->", b"<!--->"])
+def test_invalid_utf8_after_comment(comment):
+    decoded = decode_html(comment + b"<p>abc\xff</p><!--tail-->", "charset=utf-8")
+    assert "decode_failed:utf-8" in decoded.warnings
+    assert any(map(is_blocking_encoding_warning, decoded.warnings))
+
+
+@pytest.mark.parametrize("raw", [
+    b'<div title="<!--">abc\xff</div><!--tail-->',
+    b'<script>const v="<!--";</script><p>abc\xff</p><!--tail-->',
+    b"<STYLE data-x='>'>/* <!-- */</STYLE><p>abc\xff</p><!--tail-->",
+])
+def test_false_comment_opener(raw):
+    with pytest.raises(UnicodeDecodeError):
+        raw.decode("utf-8")
+    decoded = decode_html(raw, "charset=utf-8")
+    assert "decode_failed:utf-8" in decoded.warnings
+    assert any(w.startswith("replacement_char:") for w in decoded.warnings)
+    assert "high_mojibake" in decoded.warnings
+
+
+def test_fallback_replacement_outside_comments(monkeypatch):
+    from newscollector.fetch import encoding
+
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(encoding, "from_bytes", Mock(**{"return_value.best.return_value": None}))
+    raw = b'<meta charset="utf-8"><p>\xff</p><!--\xc8\xce\xb5\xcf-->'
+    decoded = decode_html(raw)
+    assert "decode_failed:utf-8" in decoded.warnings
+    assert "replacement_char:utf-8" in decoded.warnings
 
 
 @pytest.mark.parametrize("name", ["gbk", "gb18030"])

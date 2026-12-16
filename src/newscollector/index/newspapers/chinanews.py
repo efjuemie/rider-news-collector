@@ -1,5 +1,7 @@
 import asyncio
+import hashlib
 import json
+import posixpath
 import re
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -28,6 +30,16 @@ def classify_chinanews_provenance(publisher_raw, original_source):
             return "chinanews_web"
         return "external_repost"
     return "unknown_source"
+
+
+def _scalar_str(value, *, optional=False):
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list) and len(value) == 1 and isinstance(value[0], str):
+        return value[0]
+    if optional and value is None:
+        return None
+    raise ValueError("Malformed scalar field")
 
 
 def _native(value):
@@ -67,7 +79,7 @@ def _payload(text):
     script = "\n".join(root.xpath("//script/text()"))
     data = {}
     decoder = json.JSONDecoder()
-    assignment = r"(?:^|[;,])\s*(?:(?:var|let|const)\s+)?(pageNum|totalNum|pageSize|docArr)\s*=\s*(?!=)"
+    assignment = r"(?:^|[;,])\s*(?:(?:var|let|const)\s+)?(pageNum|totalNum|pageSize|docArr|q)\s*=\s*(?!=)"
     for match in re.finditer(assignment, script, re.M):
         key = match[1]
         value, end = decoder.raw_decode(script, match.end())
@@ -80,7 +92,7 @@ def _payload(text):
     visible = root.text_content().strip()
     if re.fullmatch(r"(?:正在)?加载中[.…]*|loading[.…]*", visible, re.I):
         raise ValueError("Search still loading")
-    return data, "没有找到相关内容" in visible
+    return data, "没有找到相关内容" in visible, "没有找到相关内容" in script
 
 
 def _remove_hidden(root):
@@ -245,24 +257,54 @@ class ChinaNewsAdapter(WebNewsAdapter):
     def validate_carrier(self, record):
         return "website"
 
-    def _record(self, item, window):
+    def _record(self, item, window, *, number=1, pos=1, isolated=None):
         from ...fetch.downloader import canonicalize_url
 
+        def isolate(reason, host=None):
+            if isolated is not None:
+                isolated.append(dict(page_no=number, position=pos, reason=reason, host=host))
+            fields = (item.get("unique_id"), item.get("url"), item.get("title"), item.get("pubtime"))
+            digest = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()[:16]
+            return f"isolated:{reason}:{pos}:{digest}", None
+
         try:
-            url = item["url"].strip()
-            title = strip_html_tags(item["title"])
-            day = datetime.fromisoformat(item["pubtime"]).date()
-            native = _native(item.get("unique_id"))
+            if item.get("title") is None:
+                return isolate("missing_title")
+            if item.get("url") is None:
+                return isolate("missing_url")
+            url = _scalar_str(item["url"]).strip()
+            if url.startswith("//"):
+                url = "https:" + url
+            elif url.startswith("/"):
+                url = "https://www.chinanews.com.cn" + url
+            title = strip_html_tags(_scalar_str(item["title"]))
+            day = datetime.fromisoformat(_scalar_str(item["pubtime"])).date()
+            unique_id = item.get("unique_id")
+            if isinstance(unique_id, list):
+                if len(unique_id) != 1 or type(unique_id[0]) not in (str, int):
+                    raise ValueError("Malformed unique_id")
+                unique_id = unique_id[0]
+            elif unique_id is not None and type(unique_id) not in (str, int):
+                raise ValueError("Malformed unique_id")
+            native = _native(unique_id)
             if not valid_url(url) or not title:
                 raise ValueError
-            ident = _url_id(url)
-            if ident and native.isdigit() and native != ident:
+            summary = strip_html_tags(_scalar_str(item.get("content_without_tag"), optional=True))
+            parts = urlsplit(url)
+            if ".." in parts.path.split("/"):
                 raise ValueError
-            key = stable_provider_id(self.source_id, canonicalize_url(url), ident or native)
-            summary = strip_html_tags(item.get("content_without_tag"))
+            ident = _url_id(url)
+            if not self.allowed_url(url):
+                return isolate("external_host", parts.hostname)
+            # Gallery URLs carry a photo ID separate from the CMS news ID.
+            gallery = posixpath.normpath(parts.path).lower().startswith("/tp/")
+            if not gallery and ident and native.isdigit() and native != ident:
+                raise ValueError
+            provider_id = (native or ident) if gallery else (ident or native)
+            key = stable_provider_id(self.source_id, canonicalize_url(url), provider_id)
         except (ValueError, TypeError, AttributeError, KeyError) as exc:
             raise PaginationDrift("Malformed China News record") from exc
-        if not self.allowed_url(url) or not window.start_date <= day < window.end_exclusive:
+        if not window.start_date <= day < window.end_exclusive:
             return key, None
         return key, IndexRecordInput(key, title, provider=self.source_id, source_id=self.source_id,
                                      date_raw=day.isoformat(), summary_raw=summary, original_url=url, carrier="website")
@@ -283,14 +325,14 @@ class ChinaNewsAdapter(WebNewsAdapter):
         if status := _restriction(response.status_code, text):
             return WebPage(number, [], status=status, headers={"Retry-After": response.headers.get("Retry-After", "")})
         try:
-            data, empty = _payload(text)
-            return self._page(data, empty, keyword, window, number, state)
+            data, visible_empty, script_empty = _payload(text)
+            return self._page(data, visible_empty, script_empty, keyword, window, number, state)
         except PaginationDrift:
             raise
         except (ValueError, KeyError, etree.ParserError):
             return WebPage(number, [], status="needs_review", error_msg="Invalid China News search response")
 
-    def _page(self, data, empty, keyword, window, number, state):
+    def _page(self, data, visible_empty, script_empty, keyword, window, number, state):
         current, total, size, items = (data[k] for k in ("pageNum", "totalNum", "pageSize", "docArr"))
         if (not isinstance(items, list) or any(type(n) is not int or n < 0 for n in (current, total, size))
                 or size != self.settings["page_size"]):
@@ -298,10 +340,12 @@ class ChinaNewsAdapter(WebNewsAdapter):
         if current != number or state.get("total", total) != total or state.get("size", size) != size:
             raise PaginationDrift("Search page or count changed")
         if not total:
-            if items or not empty or number != 1:
+            query = data.get("q")
+            confirmed = (visible_empty and (query is None or query == keyword)) or (script_empty and query == keyword)
+            if items or not confirmed or number != 1:
                 raise ValueError("Unconfirmed empty result")
             return WebPage(number, [], True, total, size, empty_confirmed=True)
-        if empty:
+        if visible_empty:
             raise PaginationDrift("Contradictory empty marker")
         caps = self.capabilities()
         limit = min(total, caps.display_cap or total, caps.max_pages * size if caps.max_pages else total)
@@ -312,9 +356,9 @@ class ChinaNewsAdapter(WebNewsAdapter):
         # A display limit can return either a truncated page or the full boundary page.
         count_total = limit if len(items) == limit - offset else total
         validate_page_count(number, len(items), count_total, size, False)
-        raw, records = [], []
-        for item in items:
-            key, record = self._record(item, window)
+        raw, records, isolated = [], [], []
+        for pos, item in enumerate(items, 1):
+            key, record = self._record(item, window, number=number, pos=pos, isolated=isolated)
             if key in raw:
                 raise PaginationDrift("Duplicate provider ID within page")
             raw.append(key)
@@ -329,7 +373,7 @@ class ChinaNewsAdapter(WebNewsAdapter):
             cursor = dict(keyword=keyword, page_no=number + 1, total=total, size=size,
                           previous=fingerprint, seen_fingerprints=[*seen, fingerprint])
         return WebPage(number, records, cursor is None and not cap, total, size, next_page_state=cursor,
-                       raw_ids=tuple(raw), observed_cap=cap)
+                       raw_ids=tuple(raw), observed_cap=cap, isolated_records=tuple(isolated))
 
     def _links(self, text, url):
         if not self.allowed_url(url) or not _url_id(url):

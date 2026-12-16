@@ -20,7 +20,7 @@ from .db.repository import now
 from .db.schema import as_utc, utc_stamp
 from .fetch.classifier import missing_article_prompt
 from .fetch.downloader import AsyncDownloader, Snapshot, utc_now
-from .fetch.encoding import decode_archived
+from .fetch.encoding import decode_archived, is_blocking_encoding_warning
 from .index.base import IndexRecordInput, PaginationDrift
 from .index.importer import has_credentials, safe_diagnostic, safe_inspect_url, valid_url
 from .index.newspapers import get_adapter, is_website_source
@@ -32,7 +32,7 @@ from .index.planner import Window, decide_window_plan
 from .index.ringdata_cdp import AuthRequiredError
 from .monitor import collection_status, source_metrics
 from .parse.base import ParseResult
-from .parse.pipeline import parse_html
+from .parse.pipeline import check_replacement_chars, parse_html
 
 
 def _parse(cfg, adapter, row, decoded, url):
@@ -60,9 +60,9 @@ def _parse(cfg, adapter, row, decoded, url):
         parsed.quality_status = "needs_review"
         parsed.quality_warnings.extend(w for w in row["legacy_conflicts"] if w not in parsed.quality_warnings)
     parsed.quality_warnings.extend(decoded.warnings)
-    encoding_errors = {"encoding_ambiguous", "high_mojibake", "high_replacement_rate"}
-    if not parsed.body_text.strip() or encoding_errors.intersection(decoded.warnings):
+    if not (parsed.body_text or "").strip() or any(is_blocking_encoding_warning(w) for w in decoded.warnings):
         parsed.quality_status = "needs_review"
+    check_replacement_chars(parsed)
     if isinstance(adapter, WebNewsAdapter):
         return parsed, parsed.carrier
     carrier = row["verified"] or row["carrier"]
